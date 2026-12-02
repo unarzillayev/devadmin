@@ -190,7 +190,7 @@ async def test_insert_rejects_values_it_cannot_store_faithfully(db, adapter, act
     assert await DevadminAction.all().count() == 0
 
 
-@pytest.mark.parametrize("kind", ["create", "update", "delete", "action", "custom", "login", "login_failed"])
+@pytest.mark.parametrize("kind", ["create", "update", "delete", "action", "custom", "login", "login_failed", "export"])
 async def test_insert_accepts_every_kind(db, adapter, kind):
     await adapter.history.insert(_action(kind=kind), [])
     assert [entry.kind for entry in await adapter.history.recent(0, 10)] == [kind]

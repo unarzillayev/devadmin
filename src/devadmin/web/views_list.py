@@ -109,6 +109,10 @@ class ListLinks:
     def page(self, number: int) -> str:
         return self.build({"p": str(number) if number > 1 else None}, keep_page=True)
 
+    def export(self) -> str:
+        params = {name: value for name, value in self.current.items() if name != "p"}
+        return url(self.request, "m", self.key, "export.csv", **params)
+
     def hidden_for_search(self) -> list[tuple[str, str]]:
         return [(name, value) for name, value in self.current.items() if name not in ("q", "p")]
 
@@ -185,7 +189,7 @@ def row_count(total: int | None, approximate: int | None) -> str:
     return "1 row" if total == 1 else f"{total} rows"
 
 
-def _single_values(request: Request) -> dict[str, str]:
+def single_values(request: Request) -> dict[str, str]:
     seen: dict[str, str] = {}
     for name, value in request.query_params.multi_items():
         if name in seen:
@@ -209,7 +213,7 @@ async def index(request: Request) -> Response:
 @router.get("/m/{key}/")
 async def list_page(request: Request, key: str) -> Response:
     admin = get_admin(request, key)
-    return await list_response(request, admin, key, _single_values(request))
+    return await list_response(request, admin, key, single_values(request))
 
 
 async def list_response(
@@ -243,6 +247,7 @@ async def list_response(
         can_add=admin.options.has_add_permission(request),
         actions=list(available_actions(request, admin).values()),
         list_query=urlencode(current),
+        export_link=links.export() if admin.export else None,
         action_error=error,
         zone=ctx.site.zone_name if result.zoned else None,
     )

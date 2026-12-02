@@ -24,7 +24,7 @@ _CELL_LIMIT = 80
 _NULL = "null"
 _ERROR = "(error)"
 _EMPTY = "-"
-_REJECTED_VALUE = "invalid filter or search value"
+REJECTED_VALUE = "invalid filter or search value"
 _PAGE = re.compile(r"[0-9]{1,9}")
 _ORDER_ENTRY = re.compile(r"(-?)([0-9]{1,4})")
 _WORD = re.compile(r'"([^"]*)"|\S+')
@@ -203,7 +203,7 @@ async def scoped_rows(admin: BoundAdmin, adapter: Adapter, pks: list[Any], reque
     try:
         return await adapter.query(admin.info.model, query, 0, len(pks))
     except RejectedValue:
-        raise BadRequest(_REJECTED_VALUE) from None
+        raise BadRequest(REJECTED_VALUE) from None
 
 
 def _field_filter(admin: BoundAdmin, name: str, field: FieldInfo, raw: str) -> Filter:
@@ -296,7 +296,7 @@ async def run_list(
         fetched = await adapter.query(model, query, (page - 1) * per_page, per_page + 1)
         total, approximate = await _count(adapter, model, query, threshold)
     except RejectedValue:
-        raise BadRequest(_REJECTED_VALUE) from None
+        raise BadRequest(REJECTED_VALUE) from None
     rows = fetched[:per_page]
     pages = None if total is None else max(1, math.ceil(total / per_page))
     models = {info.key: info.model for info in adapter.list_models()}
@@ -318,38 +318,39 @@ async def _count(adapter: Adapter, model: Any, query: Query, threshold: int) -> 
 
 
 _Reader = Callable[[Adapter, Any], Awaitable[Cell]]
+ValueReader = Callable[[Adapter, Any], Awaitable[tuple[Any, FieldInfo | None]]]
+
+
+def value_reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column) -> ValueReader:
+    if column.kind == "method":
+        method = getattr(admin.options, column.name)
+
+        async def read_method(adapter: Adapter, row: Any) -> tuple[Any, FieldInfo | None]:
+            value = method(row)
+            if inspect.isawaitable(value):
+                value = await value
+            return (bool(value) if column.boolean else value), None
+
+        return read_method
+
+    async def read_field(adapter: Adapter, row: Any) -> tuple[Any, FieldInfo | None]:
+        return _field_value(adapter, models, column, row)
+
+    return read_field
 
 
 def _reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column, zone: tzinfo) -> _Reader:
     link = column.name in admin.link_columns
+    read = value_reader(admin, models, column)
 
-    def failed() -> Cell:
-        logger.exception("list column %r of %s failed", column.name, admin.info.key)
-        return Cell(_ERROR, None, link)
-
-    if column.kind == "method":
-        method = getattr(admin.options, column.name)
-
-        async def read_method(adapter: Adapter, row: Any) -> Cell:
-            try:
-                value = method(row)
-                if inspect.isawaitable(value):
-                    value = await value
-                if column.boolean:
-                    return Cell("", bool(value), link)
-                return _cell(value, None, link, zone)
-            except Exception:
-                return failed()
-
-        return read_method
-
-    async def read_field(adapter: Adapter, row: Any) -> Cell:
+    async def read_cell(adapter: Adapter, row: Any) -> Cell:
         try:
-            return _cell(*_field_value(adapter, models, column, row), link, zone)
+            return _cell(*await read(adapter, row), link, zone)
         except Exception:
-            return failed()
+            logger.exception("list column %r of %s failed", column.name, admin.info.key)
+            return Cell(_ERROR, None, link)
 
-    return read_field
+    return read_cell
 
 
 def _field_value(
@@ -381,13 +382,13 @@ def _cell(value: Any, field: FieldInfo | None, link: bool, zone: tzinfo) -> Cell
         return Cell(_EMPTY, None, link)
     if isinstance(value, bool):
         return Cell("", value, link)
-    text = _text(value, field, zone)
+    text = display_text(value, field, zone)
     if len(text) > _CELL_LIMIT:
         text = text[: _CELL_LIMIT - 1] + "…"
     return Cell(text, None, link, isinstance(value, datetime) and value.tzinfo is not None)
 
 
-def _text(value: Any, field: FieldInfo | None, zone: tzinfo) -> str:
+def display_text(value: Any, field: FieldInfo | None, zone: tzinfo, iso: bool = False) -> str:
     if field is not None and field.choices:
         for choice, label in field.choices:
             if choice == value:
@@ -397,7 +398,7 @@ def _text(value: Any, field: FieldInfo | None, zone: tzinfo) -> str:
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             value = value.astimezone(zone)
-        return value.strftime("%Y-%m-%d %H:%M")
+        return value.isoformat() if iso else value.strftime("%Y-%m-%d %H:%M")
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):

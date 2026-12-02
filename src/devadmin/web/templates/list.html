@@ -19,6 +19,7 @@
     <button type="submit" class="button">Search</button>{% if search %} <a class="clear-search" href="{{ url('m', key, '') }}">Clear</a>{% endif %}
   </form>
   {% endif %}
+  {% if export_link %}<a class="button export" href="{{ export_link }}" hx-boost="false">Export CSV</a>{% endif %}
 </div>
 <div class="changelist{% if filters %} has-filters{% endif %}">
 <div class="changelist-main">

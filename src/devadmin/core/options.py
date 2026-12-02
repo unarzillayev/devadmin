@@ -78,6 +78,7 @@ class ModelAdmin:
     readonly_fields: list[str] | None = None
     actions: list[str | Callable[..., Any]] | None = None
     transactional: bool = False
+    export: bool = True
 
     def has_view_permission(self, request: "Request | None", obj: Any = None) -> bool:
         return True

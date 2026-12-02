@@ -279,7 +279,7 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
                 )
     if not isinstance(config.secret_key, str) or len(config.secret_key) < 16:
         errors.append("AdminConfig.secret_key: must be a string of at least 16 characters")
-    for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows"):
+    for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows", "max_export_rows"):
         if not _is_positive_int(getattr(config, option)):
             errors.append(f"AdminConfig.{option}: must be a positive integer")
     for option in ("startup", "shutdown"):

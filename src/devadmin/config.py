@@ -31,5 +31,6 @@ class AdminConfig:
     secure_cookies: bool = True
     exact_count_threshold: int = 100_000
     max_cascade_rows: int = 1000
+    max_export_rows: int = 100_000
     startup: Callable[[], Awaitable[None]] | None = None
     shutdown: Callable[[], Awaitable[None]] | None = None

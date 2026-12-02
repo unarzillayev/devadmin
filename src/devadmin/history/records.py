@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-ACTION_KINDS = frozenset({"create", "update", "delete", "action", "custom", "login", "login_failed"})
+ACTION_KINDS = frozenset({"create", "update", "delete", "action", "custom", "login", "login_failed", "export"})
 ACTION_SOURCES = frozenset({"panel", "code"})
 CHANGE_OPS = frozenset({"create", "update", "delete"})
 

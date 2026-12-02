@@ -33,7 +33,7 @@ _HOOKS = (
     "delete_model",
 )
 _WRITE_PERMISSIONS = ("has_add_permission", "has_change_permission", "has_delete_permission")
-_LABEL_OPTIONS = ("label", "label_plural")
+_METHOD_NAMED_OPTIONS = ("label", "label_plural", "export")
 _MISSING = object()
 _SEARCH_MODES: dict[str, Literal["exact", "startswith", "contains"]] = {
     "=": "exact",
@@ -98,6 +98,7 @@ class BoundAdmin:
     search_entries: list[SearchEntry] = dataclass_field(default_factory=list)
     filter_targets: dict[str, FieldInfo] = dataclass_field(default_factory=dict)
     fieldset_collapsed: list[bool] | None = None
+    export: bool = True
 
 
 def model_label(name: str) -> str:
@@ -167,6 +168,7 @@ def bind_admin(
         search_entries=binder.search_entries,
         filter_targets=binder.filter_targets(filters),
         fieldset_collapsed=binder.fieldset_collapsed(fieldsets),
+        export=binder.export(),
     )
     if read_only:
         for hook in _WRITE_PERMISSIONS:
@@ -277,6 +279,15 @@ class _Binder:
         self.error(option, "must be a non-empty string")
         return None
 
+    def export(self) -> bool:
+        value = inspect.getattr_static(self.options, "export")
+        if _is_method(value):
+            return True
+        if isinstance(value, bool):
+            return value
+        self.error("export", "must be True or False")
+        return True
+
     def check_hooks(self) -> set[str]:
         broken = set()
         for hook in _HOOKS:
@@ -343,7 +354,7 @@ class _Binder:
 
     def method(self, name: str) -> Callable[..., Any] | None:
         static = _MISSING
-        if not name.startswith("_") and (not hasattr(ModelAdmin, name) or name in _LABEL_OPTIONS):
+        if not name.startswith("_") and (not hasattr(ModelAdmin, name) or name in _METHOD_NAMED_OPTIONS):
             static = inspect.getattr_static(self.options, name, _MISSING)
         if static is _MISSING:
             self.error("list_display", f"{name!r} is not a field, a path or a method of {self.owner}")

@@ -15,7 +15,7 @@ from devadmin.core.forms import FormField, FormResult, form_fields, initial_valu
 from devadmin.core.listing import BadRequest, ListParams, build_query
 from devadmin.core.options import ModelAdmin
 from devadmin.core.values import parse_scalar
-from devadmin.web import views_delete, views_history
+from devadmin.web import views_delete, views_export, views_history
 from devadmin.web.deps import (
     client_address,
     ctx_of,
@@ -533,6 +533,7 @@ MODEL_VIEWS: dict[str, tuple[frozenset[str], Callable[[Request, str], Awaitable[
     "add": (frozenset({"GET", "POST"}), add_page),
     "autocomplete": (frozenset({"GET"}), autocomplete),
     "action": (frozenset({"POST"}), views_delete.action_page),
+    "export.csv": (frozenset({"GET"}), views_export.export_page),
 }
 
 

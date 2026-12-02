@@ -15,6 +15,7 @@ The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortois
 - [Customising a model](#customising-a-model)
 - [How the panel writes](#how-the-panel-writes)
 - [How the panel deletes](#how-the-panel-deletes)
+- [Exporting a list](#exporting-a-list)
 - [History](#history)
 - [Access and security](#access-and-security)
 - [Command line](#command-line)
@@ -177,6 +178,7 @@ passes the values in.
 | `secure_cookies` | `bool` | `True` | Marks the panel's cookies `Secure`. |
 | `exact_count_threshold` | `int` | `100_000` | Above this estimated row count an unfiltered list shows "about N rows" and previous/next links instead of page numbers. Estimates come from PostgreSQL only. |
 | `max_cascade_rows` | `int` | `1000` | Largest number of related rows a delete may affect. |
+| `max_export_rows` | `int` | `100_000` | Largest number of rows a CSV export may hold; a larger export is refused. See [Exporting a list](#exporting-a-list). |
 | `startup` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line before it works, to start your ORM. The web panel ignores it. |
 | `shutdown` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line afterwards. The web panel ignores it. |
 
@@ -186,7 +188,7 @@ lists every problem, one per line, each naming the field, for example
 `AdminConfig.secret_key: must be a string of at least 16 characters` or
 `AdminConfig.access_flag: models.User has no field 'is_staff'`. The checks cover the model and field
 names (the login field must be a string field and the access flag a boolean field), the model lists,
-`groups`, `sensitive_patterns`, `secret_key`, the three numbers, `allowed_ips`, `timezone`, `startup` and
+`groups`, `sensitive_patterns`, `secret_key`, the four numbers, `allowed_ips`, `timezone`, `startup` and
 `shutdown`.
 
 `timezone` changes how date-times are shown and typed, not how they are stored:
@@ -283,12 +285,14 @@ another panel, does not leak in. A submodule counts once it is imported, for exa
 | `readonly_fields` | none | Form fields shown but not editable. Each must be in the form. |
 | `actions` | none | Names of methods decorated with `@action` (or such functions). Bulk "Delete selected" is built in and needs no entry. |
 | `transactional` | `False` | Runs an overridden `save_model`, `delete_model` and every action of the class inside one transaction with its history. See [How the panel writes](#how-the-panel-writes). |
+| `export` | `True` | `False` hides the "Export CSV" button of the list page and answers the export address with 404. See [Exporting a list](#exporting-a-list). |
 
 Without `label` and `label_plural`, the names come from the class name: `OrderItem` is "Order item" and
 "Order items", `Status` is "Status" and "Statuses". Given only `label`, the plural is made from it the
 same way; given only `label_plural`, the singular still comes from the class name. Both must be
 non-empty strings; surrounding spaces are dropped. A method named `label` or `label_plural` stays a
-list column, as in 0.1.0, and does not set a name.
+list column, as in 0.1.0, and does not set a name. In the same way, a method named `export` stays a
+list column or an action and does not turn the export off; `export` itself must be `True` or `False`.
 
 A `SimpleFilter` subclass sets `title` and `parameter` and implements `lookups(request)`, which returns
 `(value, label)` pairs, and `filters(value)`, which returns a list of
@@ -309,7 +313,7 @@ returns a Starlette `Response`, the panel returns it; otherwise it redirects to 
 | `has_add_permission(request)` | `True` | `False` removes the add page. |
 | `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
 | `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
-| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page, to the autocomplete of foreign keys that point at this model, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
+| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page and its CSV export, to the autocomplete of foreign keys that point at this model, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
 | `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. |
 | `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
 
@@ -435,6 +439,50 @@ Read this before you let the panel touch production data.
   before the error. With `transactional = True` a failure rolls everything back and nothing is
   recorded.
 
+## Exporting a list
+
+Every list page has an "Export CSV" button next to the search box. It downloads, as one CSV file, the
+rows the list shows across all of its pages. The address is
+`<mount>/m/<model key>/export.csv?<the list's parameters>`.
+
+- The rows are those of the list the button was pressed on: the same search, filters and ordering, and
+  the same `get_queryset_filters` row scope. The page number is ignored.
+- There is one column per `list_display` entry, in order, and the header row holds the column labels
+  of the list page. Method columns are computed for each row, as on the list; a method that raises
+  gives `(error)` and is logged.
+- The values are the list's values as plain text, without the list's cut at 80 characters: `true` or
+  `false` for booleans, an empty cell for an empty value, the label for an enum, the target row's name
+  for a foreign key, ISO 8601 with the offset for a date-time (converted to `timezone`; a stored
+  date-time without a time zone is written as it is), and the stored digits for a decimal.
+- A cell whose text starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so
+  that a spreadsheet does not run it as a formula. A cell that holds a number (an integer, decimal or
+  float value written as plain digits, such as `-5.00`) is left as it is, so negative numbers stay
+  numbers. The header row follows the same rule.
+- The file is UTF-8 with a byte order mark, so that Excel reads Cyrillic and other non-Latin text
+  correctly, and its lines end with `\r\n`. It is named `<plural label>-<YYYYMMDD-HHMMSS>.csv`, with
+  the time in `timezone`. Only ASCII letters and digits of the label are kept; a label without any
+  falls back to the model's class name.
+- Rows are read from the database in batches of 1000 and streamed to the browser, so a large export is
+  never held in memory.
+- An export of more than `max_export_rows` rows (100 000 by default) is refused, never cut: the panel
+  returns to the list with a message that names the limit and asks to narrow the search or the
+  filters. To check, the panel asks the database for the row after the limit, which does not count an
+  unfiltered table in full, and counts the rows only when there are no more than the limit.
+- The export opens on the same rule as the list: a signed-in panel user with view permission on the
+  model. A model the user may not view answers 404. Sensitive fields cannot be named in
+  `list_display`, so their values never appear in an export. `export = False` on the `ModelAdmin`
+  hides the button and answers the address with 404.
+- Every export is recorded in history when it starts, before the first byte is sent, as an action of
+  kind `export` with no object changes. Recent actions shows who made it, when, the model, the number
+  of rows and the search, filter and ordering parameters, for example
+  `Exported 3 rows of Orders (q=A-1&status=paid)`; `meta` holds `model`, `rows` and the URL-encoded
+  `query`. The number is the count at the start, and the file holds at most that many rows. Each batch
+  is a separate query, so rows created, changed or deleted while the file streams can be skipped or
+  repeated.
+- If reading fails part-way, the error is logged (logger `devadmin`) and the download is broken off
+  rather than finished, so the browser reports it as failed; the error text is never written into the
+  file. The history entry stays.
+
 ## History
 
 ### What is recorded
@@ -442,6 +490,7 @@ Read this before you let the panel touch production data.
 - Every create, update and delete made through the panel, and every action that changed a selected
   row.
 - Every login and failed login, as an entry with no object changes (shown under "Recent actions").
+- Every CSV export, as an entry with no object changes; see [Exporting a list](#exporting-a-list).
 - Every `devadmin grant` and `devadmin revoke` that changed the access flag.
 - Changes your own code records with `devadmin.history.action` (below).
 
@@ -453,7 +502,7 @@ An entry is one action with one change per affected object.
 
 - The action: time, actor (id and a text snapshot; there is no foreign key to the user table, actor
   `system` when there is none), kind (`create`, `update`, `delete`, `action`, `custom`, `login`,
-  `login_failed`), summary, source (`panel` or `code`), client address and a JSON `meta`.
+  `login_failed`, `export`), summary, source (`panel` or `code`), client address and a JSON `meta`.
 - Each change: model key, primary key as text, the object's text representation, the operation
   (`create`, `update` or `delete`), the changed fields with their old and new values, a snapshot of the
   full row (after a create or update, before a delete), and the label and type of every field at the
@@ -586,8 +635,8 @@ object).
   be set from the panel. A model's own primary key is still shown and searchable when its name matches.
 - A user who passes login can do everything by default. `read_only_models`, `exclude_models` and the
   `has_*_permission` methods narrow that.
-- `get_queryset_filters` scopes the rows the panel reaches: the list page, foreign-key autocomplete,
-  bulk actions, and the change, delete and history pages, which answer 404 for a row outside it, the
+- `get_queryset_filters` scopes the rows the panel reaches: the list page and its CSV export,
+  foreign-key autocomplete, bulk actions, and the change, delete and history pages, which answer 404 for a row outside it, the
   same as for a missing row. An edit may move a row out of the scope. The history of a deleted row is
   hidden (404) for an admin class that defines `get_queryset_filters`. It is still a row scope, not a
   permission system: to refuse a row by rule, use the `has_*_permission` methods, which receive the
@@ -655,7 +704,7 @@ Errors are one line on stderr starting with `error: `, warnings start with `warn
 - Rows cannot be edited on the list page. There are no inlines.
 - There is no revert and no recovery of deleted objects. The stored history has the data for both.
 - Many-to-many relations are shown read-only, and their link rows are not recorded in history.
-- There is no CSV import or export.
+- There is no CSV import.
 - Tortoise ORM is the only adapter. The adapter interface is internal and may change.
 - History tables and your models must share one database connection.
 - A row whose primary key is exactly `.` or `..` cannot be opened: browsers normalise such URL

@@ -536,6 +536,9 @@ def test_every_problem_is_reported_at_once(db, make_site):
     ({"session_seconds": 0}, "AdminConfig.session_seconds: must be a positive integer"),
     ({"exact_count_threshold": -1}, "AdminConfig.exact_count_threshold: must be a positive integer"),
     ({"max_cascade_rows": 0}, "AdminConfig.max_cascade_rows: must be a positive integer"),
+    ({"max_export_rows": 0}, "AdminConfig.max_export_rows: must be a positive integer"),
+    ({"max_export_rows": True}, "AdminConfig.max_export_rows: must be a positive integer"),
+    ({"max_export_rows": "100"}, "AdminConfig.max_export_rows: must be a positive integer"),
     ({"sensitive_patterns": ("password", "")}, "AdminConfig.sensitive_patterns: must be a tuple of non-empty strings"),
 ])
 def test_config_errors(db, make_site, overrides, expected):
@@ -1195,3 +1198,28 @@ def test_a_method_named_label_stays_a_column(db, make_site):
 def test_the_label_option_is_not_a_column(db, make_site):
     errors = _override_errors(make_site, "models.Book", {"label": "Volume", "list_display": ["title", "label"]})
     assert errors == ["BookAdmin.list_display: 'label' is not a field, a path or a method of BookAdmin"]
+
+
+def test_export_is_on_by_default_and_can_be_turned_off(db, make_site):
+    assert make_site().get("models.Book").export is True
+    assert make_site(overrides=_book_admin(export=False)).get("models.Book").export is False
+    assert make_site(max_export_rows=1).config.max_export_rows == 1
+
+
+@pytest.mark.parametrize("value", [0, 1, "no", None])
+def test_export_must_be_a_boolean(db, make_site, value):
+    assert _override_errors(make_site, "models.Book", {"export": value}) == ["BookAdmin.export: must be True or False"]
+
+
+def test_a_method_named_export_stays_a_column_and_an_action(db, make_site):
+    class ColumnAdmin(ModelAdmin):
+        list_display = ["title", "export"]
+        actions = ["export"]
+
+        @action(description="Export elsewhere")
+        def export(self, request, objects=None):
+            return None
+
+    book = make_site(overrides={"models.Book": ColumnAdmin}).get("models.Book")
+    assert [c.kind for c in book.list_columns] == ["field", "method"]
+    assert list(book.actions) == ["export"] and book.export is True

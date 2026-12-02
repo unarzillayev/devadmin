@@ -1406,6 +1406,7 @@ input[type="checkbox"] {
 
 .row-action::before,
 .button.add::before,
+.button.export::before,
 .recent-line::before,
 .change-line .op::before {
   content: "";
@@ -1442,6 +1443,17 @@ input[type="checkbox"] {
 .button.add {
   gap: 0.35rem;
   border-radius: 999px;
+}
+
+.button.export {
+  gap: 0.35rem;
+  margin-left: auto;
+}
+
+.button.export::before {
+  color: var(--accent);
+  -webkit-mask-image: url("icons/download.svg");
+  mask-image: url("icons/download.svg");
 }
 
 .recent-list {
@@ -1499,6 +1511,12 @@ input[type="checkbox"] {
   color: var(--danger);
   -webkit-mask-image: url("icons/trash.svg");
   mask-image: url("icons/trash.svg");
+}
+
+.op-export::before {
+  color: var(--accent);
+  -webkit-mask-image: url("icons/download.svg");
+  mask-image: url("icons/download.svg");
 }
 
 .recent-more,
@@ -1598,6 +1616,11 @@ input[type="checkbox"] {
 .entry-kind.kind-login_failed {
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+.entry-kind.kind-export {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .change-line .op {
