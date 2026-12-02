@@ -4,6 +4,7 @@
 <section class="card error-page">
   <h1>{{ title }}</h1>
   <p>{{ message }}</p>
+  {% if object_link is defined and object_link %}<p><a href="{{ object_link }}">{{ object_label }}</a></p>{% endif %}
   <p><a href="{{ url() if signed_in else url('login') }}">{{ "Back to the home page" if signed_in else "Go to the login page" }}</a></p>
 </section>
 {% endblock %}

@@ -22,6 +22,7 @@ from devadmin.core.binding import ActionSpec, BoundAdmin
 from devadmin.core.listing import BadRequest, build_query, parse_list_params, scoped_rows
 from devadmin.core.options import ModelAdmin
 from devadmin.history.diff import build_change
+from devadmin.history.encoding import safe_text
 from devadmin.web.deps import (
     Ctx,
     client_address,
@@ -296,10 +297,16 @@ class _Deletion:
             for obj in objs
         ]
 
-    def action(self, summary: str = "") -> Any:
+    def action(self, befores: list[_Before], summary: str = "") -> Any:
         ctx = self.ctx
+        meta = {"selected": {"model": self.admin.info.key, "pks": [safe_text(before.pk) for before in befores]}}
         return ctx.history.action(
-            actor=ctx.actor, summary=summary, kind="delete", source="panel", ip=client_address(self.request)
+            actor=ctx.actor,
+            summary=summary,
+            kind="delete",
+            source="panel",
+            ip=client_address(self.request),
+            meta=meta,
         )
 
     def known(self, befores: list[_Before], related: RelatedRows) -> _KnownReprs:
@@ -329,7 +336,7 @@ class _Deletion:
         for before in befores:
             await self.remove(before.obj, len(befores))
         known = self.known(befores, related)
-        async with self.action() as act:
+        async with self.action(befores) as act:
             for before in befores:
                 await act.record_delete(self.admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
             for row in related.cascaded:
@@ -419,7 +426,7 @@ class _Deletion:
         current = await self.models.fetch(key, [before.pk for before in befores])
         changed = 0
         gone = 0
-        async with self.action(summary) as act:
+        async with self.action(befores, summary) as act:
             for before in befores:
                 now = current.get(before.pk)
                 if now is None:

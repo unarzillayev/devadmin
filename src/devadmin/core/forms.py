@@ -553,6 +553,8 @@ def stored_value(info: FieldInfo, stored: Any, convert: Callable[[FieldInfo, str
         return stored
     if kind is FieldType.DATETIME:
         return _stored_moment(stored)
+    if kind is FieldType.TIME:
+        return _stored_clock(stored)
     text = stored_text(info, stored)
     if kind is FieldType.FK:
         key = _key(info, text)
@@ -578,6 +580,19 @@ def _stored_moment(stored: Any) -> datetime:
         raise ValueError(UNREADABLE) from None
 
 
+def _stored_clock(stored: Any) -> time:
+    try:
+        return _utc_clock(time.fromisoformat(_string(stored)))
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(UNREADABLE) from None
+
+
+def _utc_clock(value: time) -> time:
+    if value.utcoffset() is not None:
+        value = datetime.combine(date(2000, 1, 2), value).astimezone(UTC).time()
+    return value.replace(tzinfo=UTC)
+
+
 def _plain_value(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
 
@@ -594,7 +609,7 @@ def same_value(info: FieldInfo, first: Any, second: Any) -> bool:
             return first == second
         return False
     if kind is FieldType.TIME and isinstance(first, time) and isinstance(second, time):
-        return _time_text(first) == _time_text(second)
+        return _utc_clock(first) == _utc_clock(second)
     if kind in (FieldType.INT, FieldType.DECIMAL, FieldType.FLOAT):
         numbers = (int, float, Decimal)
         if isinstance(first, bool) or isinstance(second, bool):

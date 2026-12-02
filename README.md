@@ -368,6 +368,9 @@ Read this before you let the panel touch production data.
   method or a `pre_save` handler is saved whole, because such code may change other columns; for those
   models a concurrent change to another column of the same row can be overwritten, as with any full ORM
   save. For ordinary models `post_save` handlers receive the list of written fields instead of `None`.
+  One write is the exception: when a restore puts back a reference that a delete cleared, it runs a
+  direct conditional update of that one column, which runs no `save()` and no `pre_save` or
+  `post_save` handler; see [Restoring a deleted object](#restoring-a-deleted-object).
 - The last write wins between a form's GET and its POST. A field the user did not touch is not written.
   But if another user changed a field after this form was loaded, and this user saves the form with that
   field still showing the old value, the old value is written back. Django's admin behaves the same way.
@@ -414,7 +417,9 @@ Read this before you let the panel touch production data.
   the refusal.
 - On confirmation, inside one transaction, the related rows are collected again, every affected row is
   snapshotted, the object is deleted, and the object, every cascaded row and every unlinked row are
-  recorded under one history action.
+  recorded under one history action. The action's `meta` lists the objects the user chose, as
+  `"selected": {"model": <model key>, "pks": [<keys as text>]}`, so that a restore can tell them from
+  the rows removed by cascade.
 - A delete that would affect more than `max_cascade_rows` (default 1000) related rows is refused with
   the totals per model. A cleanup of that size belongs in a script.
 - A delete is refused when blocking rows exist, when it would cascade into a read-only model, and when
@@ -611,7 +616,9 @@ under the entry on Recent actions. The link is shown only while no row with that
 user with view and add permission on a model that is not read-only and whose admin class does not
 override `save_model` (see below). The address is
 `<mount>/m/<model key>/<primary key>/history/<action id>/restore`, and it answers 404 whenever no
-link is shown (403 on POST for a user without add permission). The history of a deleted row answers
+link is shown (403 on POST for a user without add permission). When the only reason is that a row with
+that key exists again, the 404 page says so and links to the row, and a POST (a second click, a stale
+tab) redirects to the row with a message that it already exists. The history of a deleted row answers
 404 for an admin class that overrides `has_view_permission` or `get_queryset_filters` (see
 [History pages](#history-pages)), so such objects cannot be restored from the panel.
 
@@ -632,15 +639,25 @@ link is shown (403 on POST for a user without add permission). The history of a 
 - The same action usually deleted other rows and cleared references to them. The page shows them in
   two groups, each with its own checkbox:
   - "Removed with it" covers the rows whose deletion followed from this object's: rows whose stored
-    foreign key points at it, and rows pointing at those, and so on. It also covers the references
-    to any of them that the delete cleared. Its box, "Also restore the N rows removed with it and put
-    back the M references to them that were cleared", is checked by default, unless restoring them
-    is refused while restoring this object alone would work.
+    foreign key points at it, and rows pointing at those, and so on. Objects the user selected in the
+    same "Delete selected" never count as removed with each other, even when one points at another;
+    the delete records which objects were selected (see
+    [How the panel deletes](#how-the-panel-deletes)). Delete entries written before that record
+    existed cannot tell, and the history does not record `on_delete` either, so for them a selected
+    row that points at this object counts as removed with it. The group also covers the references
+    to any of these rows that the delete cleared. Its box, "Also restore the N rows removed with it
+    and put back the M references to them that were cleared", is checked by default, unless
+    restoring them is refused while restoring this object alone would work.
   - "Deleted by the same action, independently of it" covers the other rows of that action. These
     are the other objects of a "Delete selected", the rows removed with them, and, when this object
     was itself removed by cascade, the parent whose delete removed it. It also covers the references
-    to them that were cleared. Its box is unchecked by default. It is checked by default only when
-    nothing else can work, such as a cascaded child whose parent was deleted by the same action.
+    to them that were cleared. Its box is never checked by default, so a restore never brings back
+    an object the user deleted on purpose unless asked to.
+  - When this object cannot be restored on its own because a row it points at was deleted by the
+    same action, the page says so and names that row: "Restore author A first", linked to that row's
+    restore page when the user may restore it.
+  - The "Yes, restore" button is offered only when the choice the page starts with can work. When
+    nothing can work with the default choice, there is no button.
   - Unchecked boxes leave those rows and references alone. Everything chosen is restored in one
     transaction.
 - A cleared reference is set back only when its row still exists and the field still holds what the
@@ -651,7 +668,12 @@ link is shown (403 on POST for a user without add permission). The history of a 
   back". A reference is set back even when that model's form does not let the user edit the field
   (`readonly_fields`, `exclude`), as the delete cleared it without the form; the page says so on that
   line. The user still needs view and change permission on that row, and the row must be inside
-  `get_queryset_filters`.
+  `get_queryset_filters`. A reference is put back with a direct conditional update of that one
+  column (`... WHERE <field> IS NULL`). It does not load the row into a model or call its `save()`,
+  and no `pre_save` or `post_save` handler runs, the same as when the database cleared it.
+- Restored rows are inserted through the model like the add form's rows, so a model's own `save()`
+  and its `pre_save` and `post_save` handlers do run for them. A reference that closes a circle (see
+  below) is set right after the inserts with an ordinary save of that row, which runs them too.
 - Rows are inserted parents first. A row that refers to itself is inserted as it was. Rows that refer
   to each other in a circle are inserted with one of those references empty, and the reference is set
   right after, in the same transaction; that reference must be nullable, otherwise the restore is
@@ -664,7 +686,8 @@ link is shown (403 on POST for a user without add permission). The history of a 
   reference to put back is on a row the user may not change or cannot reach. The page lists every
   reason, for each of the two groups. A database error during the writes rolls everything back.
 - Rows of models the user may not view, or that are not in the panel, are listed by model key and
-  primary key only, as on Recent actions.
+  primary key only, as on Recent actions. Their problems name fields by their bare name and do not
+  show stored values.
 - The panel writes the rows itself, through the adapter, with their primary key and the values the
   form never writes. It does not call an overridden `save_model`: the hook's contract gives it the
   submitted fields of a new row, not a key it must keep, and a hook that ignored the key would create
@@ -673,8 +696,9 @@ link is shown (403 on POST for a user without add permission). The history of a 
 - On PostgreSQL, when a restored key is at or beyond the next value of the key's sequence (a serial or
   identity column), the sequence is moved past it in a single `setval` statement that never moves it
   backwards, so that the next insert does not collide. The check needs `USAGE` on the sequence, which
-  an application role normally has. Moving the sequence needs `SELECT` and `UPDATE` on it; without
-  them the restore is refused with a message that says so, and nothing is written. A key below the
+  an application role normally has. Moving the sequence needs `SELECT` and `UPDATE` on it. If the
+  database refuses either step, the restore is refused and nothing is written. The message gives the
+  database's own reason and names the missing privilege as the likely cause. A key below the
   sequence, the normal case, leaves it as it is.
 - Each restored row is recorded as a create and each reference put back as an update, under one action
   of kind `create` whose `meta` holds `"restore"` with the same fields as a revert, naming the delete

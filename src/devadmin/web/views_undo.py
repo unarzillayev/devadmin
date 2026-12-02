@@ -44,7 +44,8 @@ UNCHANGED_REASON = "It already has this value."
 WRITES = "Will be written."
 MISSING_TARGET = "The row it refers to (#{key}) does not exist."
 TAKEN = "Another row already has this value."
-SAME_ACTION = " It was deleted by the same action: restore it together with this row."
+SAME_ACTION = " It was deleted by the same action: restore {subject} first."
+MISSING_HIDDEN = "The row it refers to does not exist."
 OWN_SAVE = "{plural} are saved by their own save_model, which cannot be given the key to restore."
 NOT_IN_FORM = "The add form does not let you set this; it is restored as stored."
 FLAG_KEPT_OFF = "Stored as yes, restored as no: the add form does not let you grant access."
@@ -490,6 +491,7 @@ class _Restore:
             if change.op == "delete" and isinstance(change.model_key, str) and isinstance(change.object_pk, str)
         ]
         self.index = self._index()
+        self.firsts: dict[str, str | None] = {}
 
     def _index(self) -> dict[tuple[str, str, str], int]:
         index: dict[tuple[str, str, str], int] = {}
@@ -556,9 +558,10 @@ class _Restore:
         editable = self.add_form(key)
         snapshot = change.snapshot if isinstance(change.snapshot, dict) else {}
         convert = _converter(self.ctx)
+        visible = self.visible(key) is not None
         for info in fields:
             name = info.name
-            label = _stored_label(change, name, info)
+            label = _stored_label(change, name, info) if visible else printable_line(name)
             row.labels[name] = label
             present = name in snapshot
             stored = snapshot.get(name)
@@ -593,7 +596,7 @@ class _Restore:
         for name, stored in snapshot.items():
             if not isinstance(name, str) or name in known:
                 continue
-            label = _stored_label(change, name, None)
+            label = _stored_label(change, name, None) if visible else printable_line(name)
             hidden = _marked_sensitive(change, name, stored, None)
             shown = "" if hidden else display_value(stored, _stored_kind(change, name, None), self.zone)
             row.problems.append(f"{label}: {REMOVED_REASON}")
@@ -615,15 +618,28 @@ class _Restore:
                 found.add(parent)
         return found
 
+    def selected(self) -> set[int]:
+        meta = self.entry.meta if isinstance(self.entry.meta, dict) else {}
+        chosen = meta.get("selected")
+        if not isinstance(chosen, dict) or not isinstance(chosen.get("pks"), list):
+            return set()
+        keys = {(chosen.get("model"), pk) for pk in chosen["pks"] if isinstance(pk, str)}
+        return {
+            position
+            for position, change in enumerate(self.deletes)
+            if (change.model_key, change.object_pk) in keys
+        }
+
     def closure(self) -> set[int]:
         start = next(position for position, change in enumerate(self.deletes) if change is self.change)
         members = {start}
+        selected = self.selected() - members
         parents = {position: self.parents(position) for position in range(len(self.deletes))}
         grown = True
         while grown:
             grown = False
             for position in range(len(self.deletes)):
-                if position not in members and parents[position] & members:
+                if position not in members and position not in selected and parents[position] & members:
                     members.add(position)
                     grown = True
         return members
@@ -697,13 +713,23 @@ class _Restore:
     def field_label(self, change: ChangeRecord, info: FieldInfo) -> str:
         return info.label if self.visible(change.model_key) is not None else printable_line(info.name)
 
-    async def check_references(self, part: _Part) -> None:
-        by_key: dict[str, list[_Reference]] = {}
-        for reference in part.references:
-            by_key.setdefault(reference.key, []).append(reference)
+    async def check_references(self, parts: list[_Part]) -> None:
+        by_key: dict[str, list[tuple[_Part, _Reference]]] = {}
+        for part in parts:
+            for reference in part.references:
+                by_key.setdefault(reference.key, []).append((part, reference))
         for key, group in by_key.items():
-            current = await self.models.fetch(key, list(dict.fromkeys(reference.pk for reference in group)))
-            for reference in group:
+            pks = list(dict.fromkeys(reference.pk for _, reference in group))
+            current = await self.models.fetch(key, pks)
+            target = self.models.admin(key)
+            reachable: set[Any] = set()
+            writable: set[str] = set()
+            if target is not None and not own_save(target) and target.options.has_view_permission(self.request):
+                rows = await scoped_rows(target, self.ctx.adapter, [pk for pk in pks if pk in current], self.request)
+                reachable = {self.ctx.adapter.pk_of(row) for row in rows}
+                fields = form_fields(target, target.sensitive, is_new=False, view_only=False)
+                writable = {field.info.name for field in fields if not field.readonly}
+            for part, reference in group:
                 obj = current.get(reference.pk)
                 if obj is None:
                     reference.skip = GONE_SINCE
@@ -713,30 +739,26 @@ class _Restore:
                     reference.skip = SET_SINCE
                     continue
                 if reference.problem is None:
-                    reference.problem = await self.reference_problem(reference, obj)
+                    reference.problem = self.reference_problem(target, reference, obj, reachable)
+                if reference.problem is None and reference.info.name not in writable:
+                    reference.note = PUT_BACK_DIRECTLY
                 if reference.problem is not None:
                     subject = f"{self.subject(reference.change)}: {self.field_label(reference.change, reference.info)}"
                     part.problems.append(f"{subject}: {reference.problem}")
 
-    async def reference_problem(self, reference: _Reference, obj: Any) -> str | None:
-        target = self.models.admin(reference.key)
+    def reference_problem(
+        self, target: BoundAdmin | None, reference: _Reference, obj: Any, reachable: set[Any]
+    ) -> str | None:
         if target is None:
             return f"{printable_line(reference.key)} is not in the panel, so it cannot be changed here."
-        if own_save(target):
-            return f"{target.label_plural} are saved by their own save_model."
         if not target.options.has_view_permission(self.request):
             return "You are not allowed to change it."
-        if not await scoped_rows(target, self.ctx.adapter, [reference.pk], self.request):
+        if own_save(target):
+            return f"{self.name(reference.key)} are saved by their own save_model."
+        if reference.pk not in reachable:
             return "It is outside the rows you can change."
         if not target.options.has_change_permission(self.request, obj):
             return "You are not allowed to change it."
-        writable = {
-            field.info.name
-            for field in form_fields(target, target.sensitive, is_new=False, view_only=False)
-            if not field.readonly
-        }
-        if reference.info.name not in writable:
-            reference.note = PUT_BACK_DIRECTLY
         return None
 
     async def check(self, rows: list[_Row]) -> _Checked:
@@ -769,12 +791,15 @@ class _Restore:
             needs.append(wanted)
         checked = await _lookups(self.ctx, self.models, rows, lambda position, info: info.name in needs[position])
         for position, row in enumerate(rows):
+            visible = self.visible(row.key) is not None
             for name, message in checked[position].items():
                 hint = ""
                 info = next(item for item in row.fields if item.name == name)
-                if message != TAKEN and info.relation is not None:
+                if message != TAKEN and not visible:
+                    message = MISSING_HIDDEN
+                elif message != TAKEN and info.relation is not None:
                     target = (info.relation.target, info.relation.target_pk, safe_text(_plain(row.data[name])))
-                    hint = SAME_ACTION if target in self.index else ""
+                    hint = self.first(self.index[target], row) if target in self.index else ""
                 found[position].append(f"{row.labels.get(name, name)}: {message}{hint}")
         problems: list[str] = []
         for position, row in enumerate(rows):
@@ -788,6 +813,24 @@ class _Restore:
         if plan is None:
             problems.append("These rows refer to each other through required fields, so they cannot be inserted.")
         return _Checked(problems, plan)
+
+    def first(self, position: int, row: _Row) -> str:
+        change = self.deletes[position]
+        target_admin = self.visible(change.model_key)
+        if target_admin is None:
+            subject = self.subject(change)
+        else:
+            subject = f"{target_admin.label.lower()} {self.text(change)}"
+        if row.change is self.change and subject not in self.firsts:
+            target = self.models.admin(change.model_key)
+            link = None
+            if may_restore(self.request, target) and single_change(
+                self.entry, change.model_key, change.object_pk, "delete"
+            ) is change:
+                parts = ("m", change.model_key, change.object_pk, "history", self.entry.action_id, "restore")
+                link = url(self.request, *parts)
+            self.firsts[subject] = link
+        return SAME_ACTION.format(subject=subject)
 
     def has_links(self, rows: list[_Row]) -> bool:
         linked = self.models.with_links()
@@ -881,13 +924,13 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
     except ValueError:
         raise HTTPException(404) from None
     entry, change = await _entry_change(ctx, key, str(pk), raw_action, "delete")
-    if await ctx.adapter.get(admin.info.model, pk) is not None:
-        raise HTTPException(404)
+    existing = await ctx.adapter.get(admin.info.model, pk)
+    if existing is not None:
+        return _exists_again(request, admin, key, pk, existing)
     restore = _Restore(request, admin, key, pk, entry, change)
     target = restore.row(change, pk)
     closure, others, unstored = restore.parts()
-    await restore.check_references(closure)
-    await restore.check_references(others)
+    await restore.check_references([closure, others])
     alone = await restore.check([target])
     with_closure = await restore.check([target, *closure.rows]) if closure.present else alone
     closure_problems = [*with_closure.problems, *closure.problems] if closure.present else []
@@ -895,15 +938,12 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
     everything = await restore.check(everything_rows) if others.present else with_closure
     everything_problems = [*everything.problems, *closure.problems, *others.problems] if others.present else []
     posted = request.method == "POST"
+    default_closure = closure.present and (not closure_problems or bool(alone.problems))
+    can_submit = not (closure_problems if default_closure else alone.problems)
+    sections: list[Section] = []
     if posted:
         want_closure = closure.present and ctx.form.get("_related") == "1"
         want_others = others.present and ctx.form.get("_others") == "1"
-    else:
-        want_closure = closure.present and (not closure_problems or bool(alone.problems))
-        closure_fails = bool(closure_problems) or not closure.present
-        want_others = others.present and bool(alone.problems) and closure_fails and not everything_problems
-    sections: list[Section] = []
-    if posted:
         rows = [target, *(closure.rows if want_closure else []), *(others.rows if want_others else [])]
         put_back = [*(closure.applicable if want_closure else []), *(others.applicable if want_others else [])]
         chosen = await restore.check(rows)
@@ -935,15 +975,13 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
             fresh = _new(items, shown)
             if fresh:
                 sections.append(Section(title, fresh))
-    can_submit = (
-        not alone.problems
-        or (closure.present and not closure_problems)
-        or (others.present and not everything_problems)
-    )
     return render(
         request,
         "restore.html",
         400 if posted else 200,
+        firsts=list(restore.firsts.items()) if alone.problems else [],
+        show_closure=bool(closure.rows or closure.references),
+        show_others=bool(others.rows or others.references),
         admin=admin,
         key=key,
         object_text=restore.text(change),
@@ -955,8 +993,8 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         values=target.values,
         has_closure=closure.present,
         has_others=others.present,
-        with_closure=want_closure,
-        with_others=want_others,
+        with_closure=default_closure,
+        with_others=False,
         closure_text=_closure_text(closure) if closure.present else "",
         others_text=_others_text(others) if others.present else "",
         closure_groups=_groups(restore, closure.rows),
@@ -969,6 +1007,23 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         links_note=restore.has_links(everything_rows),
         action=url(request, "m", key, pk, "history", entry.action_id, "restore"),
         zone=ctx.site.zone_name,
+    )
+
+
+def _exists_again(request: Request, admin: BoundAdmin, key: str, pk: Any, existing: Any) -> Response:
+    ctx = ctx_of(request)
+    text = short_repr(ctx.adapter.repr_of(existing))
+    link = url(request, "m", key, pk, "")
+    if request.method == "POST":
+        return _redirect(request, link, f'{admin.label} "{text}" already exists, so nothing was restored.')
+    return render(
+        request,
+        "error.html",
+        404,
+        title="Not Found",
+        message="A row with this key exists again, so there is nothing to restore.",
+        object_link=link,
+        object_label=f"Open {admin.label.lower()} {text}",
     )
 
 

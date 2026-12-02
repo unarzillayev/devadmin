@@ -280,8 +280,8 @@ async def set_if(model: type[Model], pk: Any, field: str, expected: Any, value: 
 
 
 SEQUENCE_REFUSED = (
-    "the key sequence {name} could not be moved past the restored key {key} ({reason}); the database role"
-    " needs the SELECT and UPDATE privileges on that sequence"
+    "the key sequence {name} could not be checked or moved past the restored key {key}, likely for lack of"
+    " the SELECT or UPDATE privilege on it ({reason})"
 )
 
 

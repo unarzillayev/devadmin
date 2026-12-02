@@ -25,6 +25,8 @@
 {% for section in sections %}
 <div class="form-errors" role="alert"><p>{{ section.title }}</p>{% if section.items %}<ul class="undo-problems">{% for item in section.items %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}</div>
 {% endfor %}
+{% if firsts %}<ul class="undo-firsts">{% for subject, link in firsts %}<li>{% if link %}<a href="{{ link }}">Restore {{ subject }} first</a>{% else %}Restore {{ subject }} first; you cannot restore it from here.{% endif %}</li>
+{% endfor %}</ul>{% endif %}
 <div class="table-wrap">
 <table class="diff snapshot undo-table">
   <thead><tr><th scope="col">Field</th><th scope="col">Value to restore</th><th scope="col">Note</th></tr></thead>
@@ -36,13 +38,13 @@
 </table>
 </div>
 {% if links_note %}<p class="notice">Many-to-many links are not recorded in the history, so they are not restored.</p>{% endif %}
-{% if has_closure %}
+{% if show_closure %}
 <section class="related">
   <h2>Removed with it</h2>
   {{ group_lists(closure_groups, closure_references) }}
 </section>
 {% endif %}
-{% if has_others %}
+{% if show_others %}
 <section class="related">
   <h2>Deleted by the same action, independently of it</h2>
   {{ group_lists(other_groups, other_references) }}
@@ -57,7 +59,7 @@
   </div>
 </section>
 {% endif %}
-{% if not has_closure and not has_others %}<p class="muted">No other rows were changed by that action.</p>{% endif %}
+{% if not show_closure and not show_others and not unstored_references %}<p class="muted">No other rows were changed by that action.</p>{% endif %}
 {% if can_submit %}
 <form class="form undo-form" method="post" action="{{ action }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
