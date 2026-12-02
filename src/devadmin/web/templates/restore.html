@@ -9,7 +9,7 @@
 {% endfor %}
 {% if references %}
 <div class="related-group">
-  <h3>References to them that were cleared</h3>
+  <h3>Cleared references to them that will be put back</h3>
   <ul>{% for reference in references %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
   {% endfor %}</ul>
 </div>
@@ -52,14 +52,15 @@
 {% endif %}
 {% if unstored_references %}
 <section class="related">
-  <h2>Cleared references that cannot be put back</h2>
+  <h2>Cleared references that will not be put back</h2>
   <div class="related-group">
     <ul>{% for reference in unstored_references %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
     {% endfor %}</ul>
   </div>
 </section>
 {% endif %}
-{% if not show_closure and not show_others and not unstored_references %}<p class="muted">No other rows were changed by that action.</p>{% endif %}
+{% if not other_changes %}<p class="muted">No other rows were changed by that action.</p>{% endif %}
+{% if untouched_text %}<p class="muted">{{ untouched_text }}</p>{% endif %}
 {% if can_submit %}
 <form class="form undo-form" method="post" action="{{ action }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -67,6 +68,15 @@
 {% if has_others %}<div class="control check undo-related"><input type="checkbox" id="field-_others" name="_others" value="1"{% if with_others %} checked{% endif %}> <label for="field-_others">{{ others_text }}</label></div>{% endif %}
 <div class="delete-form">
   <button type="submit" class="button primary">Yes, restore</button>
+  <a class="button" href="{{ history_link }}">Cancel</a>
+</div>
+</form>
+{% elif together_text %}
+<form class="form undo-form" method="post" action="{{ action }}">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+{% if has_closure %}<input type="hidden" name="_related" value="1">{% endif %}
+<div class="delete-form">
+  <button type="submit" class="button primary" name="_others" value="1">{{ together_text }}</button>
   <a class="button" href="{{ history_link }}">Cancel</a>
 </div>
 </form>

@@ -279,10 +279,9 @@ async def set_if(model: type[Model], pk: Any, field: str, expected: Any, value: 
     return bool(updated)
 
 
-SEQUENCE_REFUSED = (
-    "the key sequence {name} could not be checked or moved past the restored key {key}, likely for lack of"
-    " the SELECT or UPDATE privilege on it ({reason})"
-)
+SEQUENCE_REFUSED = "the key sequence {name} could not be checked or moved past the restored key {key}{hint} ({reason})"
+SEQUENCE_PRIVILEGE = ", likely for lack of the SELECT or UPDATE privilege on it"
+INSUFFICIENT_PRIVILEGE = "42501"
 
 
 async def _advance_key_sequence(model: type[Model], key: Any) -> None:
@@ -312,7 +311,18 @@ async def _advance_key_sequence(model: type[Model], key: Any) -> None:
         )
     except OperationalError as exc:
         reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
-        raise RejectedValue(SEQUENCE_REFUSED.format(name=name or table, key=number, reason=reason)) from None
+        hint = SEQUENCE_PRIVILEGE if _sqlstate(exc) == INSUFFICIENT_PRIVILEGE else ""
+        message = SEQUENCE_REFUSED.format(name=name or table, key=number, hint=hint, reason=reason)
+        raise RejectedValue(message) from None
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    for cause in (exc, *exc.args, exc.__cause__, exc.__context__):
+        for name in ("sqlstate", "pgcode"):
+            code = getattr(cause, name, None)
+            if isinstance(code, str):
+                return code
+    return None
 
 
 def _quoted(name: str) -> str:

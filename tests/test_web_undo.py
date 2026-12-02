@@ -909,18 +909,74 @@ class _NoChangeReviewAdmin(ModelAdmin):
         return False
 
 
-async def test_a_reference_the_user_may_not_change_refuses_the_related_restore(
+class _ScopedReviewAdmin(ModelAdmin):
+    def get_queryset_filters(self, request):
+        return [Filter("body", "eq", "nothing matches")]
+
+
+class _HiddenReviewAdmin(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+@pytest.mark.parametrize("settings, reason", [
+    ({"read_only_models": ["models.Review"]}, "Left cleared: You are not allowed to change it."),
+    ({"overrides": {"models.Book": BookAdmin, "models.Review": _NoChangeReviewAdmin}}, "Left cleared: You are not allowed to change it."),
+    ({"overrides": {"models.Book": BookAdmin, "models.Review": _ScopedReviewAdmin}}, "Left cleared: It is outside the rows you can change."),
+    ({"overrides": {"models.Book": BookAdmin, "models.Review": _HiddenReviewAdmin}}, "Left cleared: You are not allowed to change it."),
+])
+async def test_references_that_cannot_be_put_back_never_block_the_rows(
+    make_logged_in, author_with_books_and_reviews, adapter, settings, reason
+):
+    author = author_with_books_and_reviews
+    books = sorted(await Book.filter(author_id=author.id).values_list("id", flat=True))
+    reviews = sorted(await Review.all().values_list("id", flat=True))
+    await _delete(make_logged_in(), AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    client = make_logged_in(**settings)
+    path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
+    page = await client.get(path)
+    text = _text(page)
+    assert 'name="_related" value="1" checked' in page.text and "Yes, restore" in page.text
+    assert "Also restore the 3 rows removed with it" in text and "put back" not in text.split("Yes, restore")[0].split("Also restore")[-1]
+    assert "Cleared references that will not be put back" in text and text.count(reason) == 2
+    assert "not possible" not in text and "cannot be restored" not in text
+    hidden = "overrides" in settings and settings["overrides"]["models.Review"] is _HiddenReviewAdmin
+    for review_id in reviews:
+        line = f"models.Review #{review_id}: book ({reason})" if hidden else f"Reviews Review #{review_id}: Book ({reason})"
+        assert line in text
+    response = await post_form(client, path, {"_related": "1"})
+    assert response.status_code == 303
+    flash = unescape((await client.get(response.headers["location"])).text)
+    assert 'Author "Reviewed" was restored, with 3 related rows. 2 references were left cleared.' in flash
+    assert sorted(await Book.filter(author_id=author.id).values_list("id", flat=True)) == books
+    assert await Review.filter(book_id__isnull=False).count() == 0
+    created = await _latest(adapter)
+    assert {change.model_key for change in created.changes} == {"models.Author", "models.Book"}
+
+
+async def test_references_that_can_be_put_back_still_are_next_to_ones_that_cannot(
     make_logged_in, author_with_books_and_reviews, adapter
 ):
     author = author_with_books_and_reviews
+    reviews = await Review.all().order_by("id")
     await _delete(make_logged_in(), AUTHOR, author.id)
     deleted = await _latest(adapter)
-    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Review": _NoChangeReviewAdmin})
+
+    class _OneReviewAdmin(ModelAdmin):
+        def has_change_permission(self, request, obj=None):
+            return obj is None or obj.id == reviews[0].id
+
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Review": _OneReviewAdmin})
     path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
     text = _text(await client.get(path))
-    assert "Book: You are not allowed to change it." in text
-    assert (await post_form(client, path, {"_related": "1"})).status_code == 400
-    assert not await Author.filter(id=author.id).exists()
+    assert "Also restore the 3 rows removed with it and put back the reference to them that was cleared" in text
+    response = await post_form(client, path, {"_related": "1"})
+    assert response.status_code == 303
+    flash = unescape((await client.get(response.headers["location"])).text)
+    assert "with 3 related rows and 1 reference put back. 1 reference was left cleared." in flash
+    assert (await Review.get(id=reviews[0].id)).book_id == reviews[0].book_id
+    assert (await Review.get(id=reviews[1].id)).book_id is None
 
 
 # Fix round 1
@@ -1103,7 +1159,7 @@ async def test_a_cleared_reference_that_was_not_stored_is_listed(make_logged_in,
     await _delete(client, AUTHOR, author.id)
     deleted = await _latest(adapter)
     text = _text(await client.get(_undo(AUTHOR, author.id, deleted.action_id, "restore")))
-    assert "Cleared references that cannot be put back" in text
+    assert "Cleared references that will not be put back" in text
     assert text.count("Not stored, so it cannot be put back.") == 2
 
 
@@ -1399,3 +1455,152 @@ async def test_a_post_against_a_read_only_access_flag_restores_it_off(make_logge
     assert (await Account.get(id=account.id)).is_superuser is False
     snapshot = (await _latest(adapter)).changes[0].snapshot
     assert snapshot["is_superuser"] is False
+
+
+# Fix round 3
+
+NODE = "/dev-admin/m/kinds.Node"
+
+
+async def _nodes_in_a_circle(client, adapter, names):
+    nodes = [await Node.create(name=name) for name in names]
+    for index, node in enumerate(nodes):
+        node.parent_id = nodes[(index + 1) % len(nodes)].id
+        await node.save()
+    data = {"action": "delete_selected", "selected": [str(node.id) for node in nodes], "confirmed": "1"}
+    assert (await post_form(client, "/dev-admin/m/kinds.Node/action", data)).status_code == 303
+    return nodes, await _latest(adapter)
+
+
+@pytest.mark.parametrize("names", [("a", "b"), ("a", "b", "c")])
+async def test_selected_rows_in_a_circle_offer_an_explicit_together_button(make_kinds_logged_in, adapter, names):
+    client = make_kinds_logged_in()
+    nodes, deleted = await _nodes_in_a_circle(client, adapter, names)
+    path = _undo(NODE, nodes[0].id, deleted.action_id, "restore")
+    page = await client.get(path)
+    text = _text(page)
+    others = len(nodes) - 1
+    label = "the other row of that action" if others == 1 else f"the {others} other rows of that action"
+    assert f'<button type="submit" class="button primary" name="_others" value="1">Restore it together with {label}</button>' in page.text
+    assert "first</a>" not in page.text and "Yes, restore" not in page.text and "checked" not in page.text
+    assert "Deleted by the same action, independently of it Nodes" in text
+    assert (await post_form(client, path, {"_others": "1"})).status_code == 303
+    assert {node.id: node.parent_id for node in await Node.all()} == {
+        node.id: nodes[(index + 1) % len(nodes)].id for index, node in enumerate(nodes)
+    }
+
+
+async def test_no_first_guidance_when_the_default_restore_works(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in()
+    first = await Node.create(name="x")
+    second = await Node.create(name="y", parent=first)
+    first.parent_id = second.id
+    await first.save()
+    await _delete(client, NODE, first.id)
+    deleted = await _latest(adapter)
+    page = await client.get(_undo(NODE, first.id, deleted.action_id, "restore"))
+    text = _text(page)
+    assert "Yes, restore" in page.text and 'name="_related" value="1" checked' in page.text
+    assert "first</a>" not in page.text and "Restore node y first" not in text
+
+
+async def test_a_failed_post_keeps_the_choice_that_was_submitted(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in()
+    first = await Node.create(name="x")
+    second = await Node.create(name="y", parent=first)
+    first.parent_id = second.id
+    await first.save()
+    await _delete(client, NODE, first.id)
+    deleted = await _latest(adapter)
+    path = _undo(NODE, first.id, deleted.action_id, "restore")
+    response = await post_form(client, path, {})
+    assert response.status_code == 400 and "Nothing was restored:" in response.text
+    assert 'name="_related" value="1">' in response.text and 'name="_related" value="1" checked' not in response.text
+    assert not await Node.exists()
+
+
+@pytest.mark.parametrize("selected", [
+    {"model": ["kinds.Node"], "pks": ["1"]},
+    {"model": {"a": 1}, "pks": ["1"]},
+    {"model": "kinds.Node", "pks": [1, {"a": 1}]},
+    {"model": "kinds.Node", "pks": "1"},
+    "kinds.Node",
+    ["kinds.Node", "1"],
+    None,
+])
+async def test_a_malformed_selection_record_is_ignored(make_kinds_logged_in, adapter, selected):
+    client = make_kinds_logged_in()
+    action_id = await _insert(adapter, [
+        ChangeRecord(
+            model_key="kinds.Node", object_pk="1", object_repr="root", op="delete", changes={},
+            snapshot={"id": 1, "name": "root", "parent": None, "guard": None, "hold": None}, field_labels={},
+        ),
+        ChangeRecord(
+            model_key="kinds.Node", object_pk="2", object_repr="child", op="delete", changes={},
+            snapshot={"id": 2, "name": "child", "parent": {"pk": 1, "repr": "root"}, "guard": None, "hold": None},
+            field_labels={},
+        ),
+    ], kind="delete", meta={"selected": selected})
+    page = await client.get(_undo(NODE, 1, action_id, "restore"))
+    assert page.status_code == 200
+    assert "Removed with it Nodes (1) child" in _text(page)
+
+
+async def test_changes_a_restore_does_not_touch_are_counted(logged_in, book, other_book, adapter):
+    action_id = await _insert(adapter, [
+        ChangeRecord(
+            model_key="models.Book", object_pk=str(book.id), object_repr="Old", op="delete", changes={},
+            snapshot={"id": book.id, "title": "Old"}, field_labels={},
+        ),
+        ChangeRecord(
+            model_key="models.Book", object_pk=str(other_book.id), object_repr="Other", op="update",
+            changes={"title": {"old": "Before", "new": "Other"}}, snapshot={}, field_labels={},
+        ),
+        ChangeRecord(
+            model_key="models.Author", object_pk=str(book.author_id), object_repr="Leo", op="update",
+            changes={"bio": {"old": None, "new": "x"}}, snapshot={}, field_labels={},
+        ),
+    ], kind="delete")
+    await Book.filter(id=book.id).delete()
+    text = _text(await logged_in.get(_undo(BOOK, book.id, action_id, "restore")))
+    assert "That action also made 2 other changes, which a restore does not touch." in text
+    assert "No other rows were changed by that action." not in text
+
+
+async def test_the_sequence_refusal_names_the_privilege_only_when_it_is_the_cause(monkeypatch):
+    from tortoise.exceptions import OperationalError
+
+    from devadmin.adapters.base import RejectedValue
+    from devadmin.adapters.tortoise import queries
+
+    class Refusal(Exception):
+        def __init__(self, text, sqlstate):
+            super().__init__(text)
+            self.sqlstate = sqlstate
+
+    class Connection:
+        capabilities = type("Capabilities", (), {"dialect": "postgres"})()
+
+        def __init__(self, error):
+            self.error = error
+
+        async def execute_query_dict(self, sql):
+            return [{"name": "public.thing_id_seq", "last": None}]
+
+        async def execute_query(self, sql):
+            raise OperationalError(self.error)
+
+    def model(error):
+        field = type("Field", (), {"generated": True})()
+        meta = type("Meta", (), {
+            "db": Connection(error), "pk": field, "db_table": "thing", "schema": None,
+            "fields_db_projection": {"id": "id"}, "pk_attr": "id",
+        })()
+        return type("Thing", (), {"_meta": meta})
+
+    with pytest.raises(RejectedValue) as denied:
+        await queries._advance_key_sequence(model(Refusal("permission denied for sequence thing_id_seq", "42501")), 5)
+    assert "likely for lack of the SELECT or UPDATE privilege" in str(denied.value)
+    with pytest.raises(RejectedValue) as other:
+        await queries._advance_key_sequence(model(Refusal("the server went away", "08006")), 5)
+    assert "privilege" not in str(other.value) and "(the server went away)" in str(other.value)

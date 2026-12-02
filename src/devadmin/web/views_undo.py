@@ -394,6 +394,7 @@ class _Reference:
     problem: str | None = None
     skip: str | None = None
     note: str = PUT_BACK
+    left: bool = False
 
 
 @dataclass
@@ -623,7 +624,10 @@ class _Restore:
         chosen = meta.get("selected")
         if not isinstance(chosen, dict) or not isinstance(chosen.get("pks"), list):
             return set()
-        keys = {(chosen.get("model"), pk) for pk in chosen["pks"] if isinstance(pk, str)}
+        model = chosen.get("model")
+        if not isinstance(model, str) or not all(isinstance(pk, str) for pk in chosen["pks"]):
+            return set()
+        keys = {(model, pk) for pk in chosen["pks"]}
         return {
             position
             for position, change in enumerate(self.deletes)
@@ -667,14 +671,34 @@ class _Restore:
             part.rows.append(row)
         unstored: list[ReferenceView] = []
         deleted_models = {change.model_key for change in self.deletes}
+        listed = {id(change) for change in self.deletes}
         for change in self.entry.changes:
             if change.op != "update" or not isinstance(change.model_key, str) or not isinstance(change.changes, dict):
                 continue
-            for reference in self.references(change, unstored, deleted_models):
+            before = len(unstored)
+            references = self.references(change, unstored, deleted_models)
+            if references or len(unstored) > before:
+                listed.add(id(change))
+            for reference in references:
                 relation = reference.info.relation
                 target = self.index[(relation.target, relation.target_pk, _key_text(reference.old))]
                 (closure if target in members else others).references.append(reference)
+        self.untouched = sum(1 for change in self.entry.changes if id(change) not in listed)
+        self.other_changes = sum(1 for change in self.entry.changes if change is not self.change)
         return closure, others, unstored
+
+    def points_at_target(self, position: int) -> bool:
+        start = next(index for index, change in enumerate(self.deletes) if change is self.change)
+        seen = {position}
+        pending = [position]
+        while pending:
+            for parent in self.parents(pending.pop()):
+                if parent == start:
+                    return True
+                if parent not in seen:
+                    seen.add(parent)
+                    pending.append(parent)
+        return False
 
     def references(
         self, change: ChangeRecord, unstored: list[ReferenceView], deleted_models: set[str]
@@ -740,11 +764,11 @@ class _Restore:
                     continue
                 if reference.problem is None:
                     reference.problem = self.reference_problem(target, reference, obj, reachable)
-                if reference.problem is None and reference.info.name not in writable:
-                    reference.note = PUT_BACK_DIRECTLY
                 if reference.problem is not None:
-                    subject = f"{self.subject(reference.change)}: {self.field_label(reference.change, reference.info)}"
-                    part.problems.append(f"{subject}: {reference.problem}")
+                    reference.skip = f"Left cleared: {reference.problem}"
+                    reference.left = True
+                elif reference.info.name not in writable:
+                    reference.note = PUT_BACK_DIRECTLY
 
     def reference_problem(
         self, target: BoundAdmin | None, reference: _Reference, obj: Any, reachable: set[Any]
@@ -821,7 +845,7 @@ class _Restore:
             subject = self.subject(change)
         else:
             subject = f"{target_admin.label.lower()} {self.text(change)}"
-        if row.change is self.change and subject not in self.firsts:
+        if row.change is self.change and subject not in self.firsts and not self.points_at_target(position):
             target = self.models.admin(change.model_key)
             link = None
             if may_restore(self.request, target) and single_change(
@@ -898,6 +922,10 @@ def _groups(restore: _Restore, rows: list[_Row]) -> list[GroupView]:
     return [GroupView(f"{restore.name(key)} ({len(texts)})", texts) for key, texts in grouped.items()]
 
 
+def _skipped(*parts: _Part) -> list[_Reference]:
+    return [reference for part in parts for reference in part.references if reference.skip is not None]
+
+
 def _reference_views(restore: _Restore, references: list[_Reference]) -> list[ReferenceView]:
     views = []
     for reference in references:
@@ -940,10 +968,11 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
     posted = request.method == "POST"
     default_closure = closure.present and (not closure_problems or bool(alone.problems))
     can_submit = not (closure_problems if default_closure else alone.problems)
+    together = not can_submit and others.present and not everything_problems
+    want_closure = closure.present and (ctx.form.get("_related") == "1" if posted else default_closure)
+    want_others = others.present and posted and ctx.form.get("_others") == "1"
     sections: list[Section] = []
     if posted:
-        want_closure = closure.present and ctx.form.get("_related") == "1"
-        want_others = others.present and ctx.form.get("_others") == "1"
         rows = [target, *(closure.rows if want_closure else []), *(others.rows if want_others else [])]
         put_back = [*(closure.applicable if want_closure else []), *(others.applicable if want_others else [])]
         chosen = await restore.check(rows)
@@ -960,7 +989,9 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
                 problems = [refused.message]
             else:
                 written = len(put_back) - len(late)
-                message = _restored_message(admin, restore.text(change), len(rows) - 1, written, len(late))
+                chosen_parts = [part for part, wanted in ((closure, want_closure), (others, want_others)) if wanted]
+                left = sum(1 for part in chosen_parts for reference in part.references if reference.left)
+                message = _restored_message(admin, restore.text(change), len(rows) - 1, written, len(late), left)
                 return _redirect(request, url(request, "m", key, pk, ""), message)
         sections.append(Section("Nothing was restored:", list(dict.fromkeys(problems))))
     else:
@@ -979,9 +1010,12 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         request,
         "restore.html",
         400 if posted else 200,
-        firsts=list(restore.firsts.items()) if alone.problems else [],
-        show_closure=bool(closure.rows or closure.references),
-        show_others=bool(others.rows or others.references),
+        firsts=[] if can_submit else list(restore.firsts.items()),
+        together_text=_together_text(closure, others) if together else "",
+        untouched_text=_untouched_text(restore.untouched),
+        other_changes=restore.other_changes,
+        show_closure=closure.present,
+        show_others=others.present,
         admin=admin,
         key=key,
         object_text=restore.text(change),
@@ -993,21 +1027,38 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         values=target.values,
         has_closure=closure.present,
         has_others=others.present,
-        with_closure=default_closure,
-        with_others=False,
+        with_closure=want_closure,
+        with_others=want_others,
         closure_text=_closure_text(closure) if closure.present else "",
         others_text=_others_text(others) if others.present else "",
         closure_groups=_groups(restore, closure.rows),
         other_groups=_groups(restore, others.rows),
-        closure_references=_reference_views(restore, closure.references),
-        other_references=_reference_views(restore, others.references),
-        unstored_references=unstored,
+        closure_references=_reference_views(restore, closure.applicable),
+        other_references=_reference_views(restore, others.applicable),
+        unstored_references=[*_reference_views(restore, _skipped(closure, others)), *unstored],
         sections=sections,
         can_submit=can_submit,
         links_note=restore.has_links(everything_rows),
         action=url(request, "m", key, pk, "history", entry.action_id, "restore"),
         zone=ctx.site.zone_name,
     )
+
+
+def _together_text(closure: _Part, others: _Part) -> str:
+    count = len(closure.rows) + len(others.rows)
+    references = len(closure.applicable) + len(others.applicable)
+    text = "Restore it together with " + _plural(count, "other row of that action", "other rows of that action")
+    if references:
+        text += " and put back " + _plural(references, "reference that was cleared", "references that were cleared")
+    return text
+
+
+def _untouched_text(count: int) -> str:
+    if not count:
+        return ""
+    if count == 1:
+        return "That action also made 1 other change, which a restore does not touch."
+    return f"That action also made {count} other changes, which a restore does not touch."
 
 
 def _exists_again(request: Request, admin: BoundAdmin, key: str, pk: Any, existing: Any) -> Response:
@@ -1027,7 +1078,9 @@ def _exists_again(request: Request, admin: BoundAdmin, key: str, pk: Any, existi
     )
 
 
-def _restored_message(admin: BoundAdmin, text: str, others: int, references: int, late: int) -> str:
+def _restored_message(
+    admin: BoundAdmin, text: str, others: int, references: int, late: int, left: int = 0
+) -> str:
     message = f'{admin.label} "{text}" was restored'
     tail = []
     if others:
@@ -1035,6 +1088,10 @@ def _restored_message(admin: BoundAdmin, text: str, others: int, references: int
     if references:
         tail.append(f"{'1 reference' if references == 1 else f'{references} references'} put back")
     message += (", " + " and ".join(tail) if tail else "") + "."
+    if left == 1:
+        message += " 1 reference was left cleared."
+    elif left:
+        message += f" {left} references were left cleared."
     if late == 1:
         message += " 1 reference had been set again or removed meanwhile and was left as it is."
     elif late:

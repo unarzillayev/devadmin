@@ -5,7 +5,7 @@ at a URL and every model of your project gets a list page, search, filters, form
 with per-model overrides in a `ModelAdmin` class. Every change made through the panel is recorded in a
 per-object history that stores the old and the new values.
 
-The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortoise ORM.
+The core does not depend on an ORM. It ships one adapter, for Tortoise ORM.
 
 ## Contents
 
@@ -19,7 +19,7 @@ The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortois
 - [History](#history)
 - [Access and security](#access-and-security)
 - [Command line](#command-line)
-- [Limitations of 0.1.0](#limitations-of-010)
+- [Limitations](#limitations)
 - [Development](#development)
 
 ## Requirements and install
@@ -647,28 +647,47 @@ tab) redirects to the row with a message that it already exists. The history of 
     row that points at this object counts as removed with it. The group also covers the references
     to any of these rows that the delete cleared. Its box, "Also restore the N rows removed with it
     and put back the M references to them that were cleared", is checked by default, unless
-    restoring them is refused while restoring this object alone would work.
+    restoring those rows is refused while restoring this object alone would work. M counts only the
+    references that will actually be put back, and the "put back" part is left out when there are
+    none.
   - "Deleted by the same action, independently of it" covers the other rows of that action. These
     are the other objects of a "Delete selected", the rows removed with them, and, when this object
     was itself removed by cascade, the parent whose delete removed it. It also covers the references
     to them that were cleared. Its box is never checked by default, so a restore never brings back
     an object the user deleted on purpose unless asked to.
-  - When this object cannot be restored on its own because a row it points at was deleted by the
-    same action, the page says so and names that row: "Restore author A first", linked to that row's
-    restore page when the user may restore it.
-  - The "Yes, restore" button is offered only when the choice the page starts with can work. When
-    nothing can work with the default choice, there is no button.
+  - The "Yes, restore" button is offered only when the choice the page starts with can work.
+  - When the default choice cannot work because a row this object points at was deleted by the same
+    action, the page says so and names that row: "Restore author A first", linked to that row's
+    restore page when the user may restore it. It names no row that itself points back at this object, directly or through other rows of the action, since that
+    row cannot be restored first either.
+  - If the default choice cannot work but restoring everything of that action would, the page offers a separate
+    button, "Restore it together with the N other rows of that action". It restores this object, the
+    rows removed with it, and the other rows listed under "Deleted by the same action, independently
+    of it", which is the only way out of rows that point at each other in a circle. It is always an
+    explicit click, never a pre-checked box. When nothing can work, there is no button.
+  - "No other rows were changed by that action." appears only when the action changed nothing else.
+    Changes of that action that a restore does not undo, such as updates that are not cleared
+    references, are counted on the page instead.
+  - After a refused restore the page keeps the boxes as they were submitted.
   - Unchecked boxes leave those rows and references alone. Everything chosen is restored in one
     transaction.
-- A cleared reference is set back only when its row still exists and the field still holds what the
-  delete left there (normally nothing); otherwise the page lists it as skipped. The write is
-  conditional inside the transaction, so a reference that someone sets between the page and the
-  write is left as it is, and the message after the restore counts it. A reference on a sensitive
-  foreign key had no stored value; the page lists it under "Cleared references that cannot be put
-  back". A reference is set back even when that model's form does not let the user edit the field
+- Cleared references never block a restore: only problems of the rows to be created again do. A
+  cleared reference is put back when all of these hold:
+  - its row still exists;
+  - its field still holds what the delete left there (normally nothing);
+  - its old value was stored;
+  - the user may change that row: its model is in the panel and viewable, it is not read-only, its
+    admin class does not override `save_model`, the row is inside `get_queryset_filters`, and
+    `has_change_permission` allows that row.
+
+  Every other cleared reference stays cleared. The page lists it under "Cleared references that
+  will not be put back", with the reason per line (rows of models the user may not view are named by
+  model key and key only), and the message after the restore says how many references were put back
+  and how many were left cleared. The write is conditional inside the transaction, so a reference
+  that someone sets between the page and the write is left as it is, and the message counts it too.
+  A reference is set back even when that model's form does not let the user edit the field
   (`readonly_fields`, `exclude`), as the delete cleared it without the form; the page says so on that
-  line. The user still needs view and change permission on that row, and the row must be inside
-  `get_queryset_filters`. A reference is put back with a direct conditional update of that one
+  line. A reference is put back with a direct conditional update of that one
   column (`... WHERE <field> IS NULL`). It does not load the row into a model or call its `save()`,
   and no `pre_save` or `post_save` handler runs, the same as when the database cleared it.
 - Restored rows are inserted through the model like the add form's rows, so a model's own `save()`
@@ -682,9 +701,8 @@ tab) redirects to the row with a message that it already exists. The history of 
   holds a unique value; a foreign key's target does not exist and is not restored in the same
   operation; a field of the stored row no longer exists on the model; a stored value no longer passes
   the form's checks; a required value was never stored; the model of a related row is not in the
-  panel, may not be added to by this user, scopes its rows per user, or overrides `save_model`; or a
-  reference to put back is on a row the user may not change or cannot reach. The page lists every
-  reason, for each of the two groups. A database error during the writes rolls everything back.
+  panel, may not be added to by this user, scopes its rows per user, or overrides `save_model`. The
+  page lists every reason, for each of the two groups. A database error during the writes rolls everything back.
 - Rows of models the user may not view, or that are not in the panel, are listed by model key and
   primary key only, as on Recent actions. Their problems name fields by their bare name and do not
   show stored values.
@@ -698,8 +716,8 @@ tab) redirects to the row with a message that it already exists. The history of 
   backwards, so that the next insert does not collide. The check needs `USAGE` on the sequence, which
   an application role normally has. Moving the sequence needs `SELECT` and `UPDATE` on it. If the
   database refuses either step, the restore is refused and nothing is written. The message gives the
-  database's own reason and names the missing privilege as the likely cause. A key below the
-  sequence, the normal case, leaves it as it is.
+  database's own reason, and names the missing privilege as the likely cause when the database reports
+  insufficient privilege. A key below the sequence, the normal case, leaves it as it is.
 - Each restored row is recorded as a create and each reference put back as an update, under one action
   of kind `create` whose `meta` holds `"restore"` with the same fields as a revert, naming the delete
   action. History pages show its kind as `restore`. The object's history then shows its whole life:
@@ -868,7 +886,7 @@ devadmin purge-history --older-than 365d --config myproject.admin_panel:config
 Errors are one line on stderr starting with `error: `, warnings start with `warning: `. Add
 `--traceback` to see the full traceback of an unexpected error.
 
-## Limitations of 0.1.0
+## Limitations
 
 - The interface is in English only.
 - Rows cannot be edited on the list page. There are no inlines.
