@@ -319,7 +319,7 @@ returns a Starlette `Response`, the panel returns it; otherwise it redirects to 
 | `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
 | `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
 | `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page and its CSV export, to the autocomplete of foreign keys that point at this model, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
-| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. |
+| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. A revert writes through it like the change form; a restore does not (see [Restoring a deleted object](#restoring-a-deleted-object)). |
 | `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
 
 For a model in `read_only_models` the panel replaces the add, change and delete permissions with a
@@ -555,10 +555,99 @@ removes from the form still appear in history. Use `sensitive_patterns` to hide 
 - If the model's admin class overrides `has_view_permission` or `get_queryset_filters`, the history
   of a deleted row and of a row that cannot be loaded answers 404 instead, because the per-object
   rule cannot be evaluated. A row outside `get_queryset_filters` also answers 404.
+- An update entry has a "Revert" link and a delete entry a "Restore" link when the user may use them;
+  see [Reverting a change](#reverting-a-change) and
+  [Restoring a deleted object](#restoring-a-deleted-object).
 - `<mount>/history` ("Recent actions") lists recent actions across all models and is open to every
   panel user. Action summaries written by host code and other users' display names are visible there
   to all of them. It decides by model-level view permission only, so the display text of a row hidden
   by an object-level rule or by `get_queryset_filters` can appear there; its link then answers 404.
+
+### Reverting a change
+
+An update entry on an object's history page has a "Revert" link while the object exists and the user
+may change it, by the same rule as the change form: `has_change_permission` for the object, a model
+that is not read-only, and a row inside `get_queryset_filters`. The address is
+`<mount>/m/<model key>/<primary key>/history/<action id>/revert`. An action that has no update of that
+object, or another object's action, answers 404, and so does the address for a user without that
+permission (403 on POST).
+
+- The confirmation page lists the fields the entry changed, each with its current value and the value
+  the revert would write, the old value stored in the entry. A field is left out, with the reason on
+  the page, when it already has that value; when it is sensitive, because its values are never
+  stored; when the change form does not write it for this admin (`readonly_fields`, fields left out
+  of the form by `fields`, `fieldsets` or `exclude`, the primary key, automatic timestamps, generated
+  values, unsupported types); and when the model no longer has it. If no field is left, the page says
+  so and has no button.
+- The stored values are untrusted text and go through the form like typed values: each is turned into
+  the text a user would type, then parsed and checked by the form. Date-times are passed with their
+  UTC offset, so the revert writes the instant that was stored whatever `timezone` is, including in
+  the hour that occurs twice when the clocks go back.
+- The page also checks that the old target of each foreign key still exists and that no other row
+  holds an old unique value. If any field fails, nothing is written and the page shows the error on
+  that field.
+- Confirming writes the remaining fields through the same path as the change form: in one
+  transaction with its history entry, or through an overridden `save_model` under the rules of
+  [How the panel writes](#how-the-panel-writes).
+- The revert is recorded as an ordinary update whose `meta` holds
+  `"revert": {"action": <id>, "model": <model key>, "pk": <key as text>, "at": <time of that action>}`.
+  History pages show its kind as `revert`, with the line "Reverts the change of action #12 of
+  2026-12-01 14:02.".
+- An object changed again after the entry can still be reverted for the entry's fields. Only those
+  fields are written, and the page shows their current values next to the values to write, so you
+  see what would be overwritten.
+
+### Restoring a deleted object
+
+A delete entry has a "Restore" link on the deleted object's history page, and under the entry on
+Recent actions, while no row with that key exists and the user has add permission on a model that is
+not read-only. The address is `<mount>/m/<model key>/<primary key>/history/<action id>/restore`. The
+history of a deleted row answers 404 for an admin class that overrides `has_view_permission` or
+`get_queryset_filters` (see [History pages](#history-pages)), and so does this address: such objects
+cannot be restored from the panel.
+
+- The confirmation page shows the values the restore will write, from the snapshot the delete stored,
+  with the original primary key.
+- The same action usually deleted other rows by cascade and set references to them to empty. The page
+  lists them and offers, checked by default, "Also restore the N rows removed with it and put back the
+  M references that were cleared". Checked, every row that action deleted is created again and every
+  reference it cleared is set back, in one transaction. A reference is set back only when its row
+  still exists and the field still holds what the delete left there (normally nothing); otherwise the
+  page lists it as skipped. Unchecked, only this object is created. For "Delete selected", the other
+  selected objects count among the rows removed with it.
+- Rows are inserted parents first. A row that refers to itself is inserted as it was. Rows that refer
+  to each other in a circle are inserted with one of those references empty, and the reference is set
+  right after, in the same transaction; that reference must be nullable, otherwise the restore is
+  refused. The order follows the stored action, so it is the same every time.
+- Values that were never stored cannot come back. A sensitive field, a field the stored row does not
+  have (added since the delete) and a field of an unsupported type get their default, or stay empty
+  when nullable, and the page says which. If a sensitive or missing field of the object itself is
+  required and has no default, the page asks for its value with the form's own field. A required field
+  of an unsupported type, and such a field of the other rows of the action, cannot be asked for:
+  restoring them is refused, naming the field.
+- A date-time that updates itself on every save (`auto_now`) gets the time of the restore; one set on
+  creation keeps its stored value.
+- The restore is refused, and nothing is written, when a row with that key exists again; another row
+  holds a unique value; a foreign key's target does not exist and is not restored in the same
+  operation; a field of the stored row no longer exists on the model; a stored value no longer passes
+  the form's checks; the model of a related row is not in the panel, may not be added to by this
+  user, or scopes its rows per user; a reference to put back is on a row outside the user's
+  `get_queryset_filters` or that the user may not change; or a model's class overrides `save_model`.
+  The page lists every reason. A database error during the writes rolls everything back.
+- The panel writes the rows itself, through the adapter, with their primary key and the values the
+  form never writes (generated keys, creation timestamps). It does not call an overridden
+  `save_model`: the hook's contract gives it the submitted fields of a new row, not a key it must keep,
+  and a hook that ignored the key would create a different row and break every reference to the old
+  one. A model whose class overrides `save_model` is therefore not restored from the panel.
+- On PostgreSQL, when a restored key is at or beyond the next value of the key's sequence (a serial or
+  identity column), the sequence is moved past it so that the next insert does not collide. A key
+  below the sequence, the normal case, leaves it as it is.
+- Each restored row is recorded as a create and each reference put back as an update, under one action
+  of kind `create` whose `meta` holds `"restore"` with the same fields as a revert, naming the delete
+  action. History pages show its kind as `restore`. The object's history then shows its whole life:
+  created, changed, deleted, restored. A restored object can be deleted and restored again.
+- Many-to-many link rows are not recorded in history, so a restore does not bring them back. The page
+  says so when a restored model has many-to-many links.
 
 ### Recording history from your own code
 
@@ -725,8 +814,11 @@ Errors are one line on stderr starting with `error: `, warnings start with `warn
 
 - The interface is in English only.
 - Rows cannot be edited on the list page. There are no inlines.
-- There is no revert and no recovery of deleted objects. The stored history has the data for both.
-- Many-to-many relations are shown read-only, and their link rows are not recorded in history.
+- Revert and restore can only write what history stored: values of sensitive fields and
+  many-to-many links do not come back, and a model whose class overrides `save_model` cannot be
+  restored from the panel.
+- Many-to-many relations are shown read-only, and their link rows are not recorded in history or
+  restored.
 - There is no CSV import.
 - Tortoise ORM is the only adapter. The adapter interface is internal and may change.
 - History tables and your models must share one database connection.

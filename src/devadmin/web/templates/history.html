@@ -21,10 +21,11 @@
   {% if object_state == "loaded" %}<a href="{{ object_link }}">Open this {{ admin.label|lower }}</a>{% elif object_state == "gone" %}This object no longer exists.{% else %}This object could not be loaded.{% endif %}
 </p>
 {% for entry in entries %}
-<article class="entry">
+<article class="entry" id="action-{{ entry.action_id }}">
   {{ history.entry_head(entry) }}
   {% for change in entry.changes %}
   {% if change.note %}<p class="entry-note">{{ change.note }}</p>{% endif %}
+  {% if change.undo_link %}<p class="entry-undo"><a class="undo-link undo-{{ change.undo_text|lower }}" href="{{ change.undo_link }}">{{ change.undo_text }}</a></p>{% endif %}
   {% if change.rows %}
   <div class="table-wrap">
   {% if change.op == "delete" %}

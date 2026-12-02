@@ -81,6 +81,10 @@ def _label(name: Any, entry: Any) -> tuple[str, str | None, bool]:
     )
 
 
+def display_value(value: Any, kind: str | None, zone: tzinfo = UTC) -> str:
+    return _display(value, kind, zone)
+
+
 def _display(value: Any, kind: str | None, zone: tzinfo) -> str:
     try:
         text = _text(value, kind, zone)

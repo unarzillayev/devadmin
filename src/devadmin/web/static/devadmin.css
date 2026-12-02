@@ -1678,3 +1678,71 @@ input[type="checkbox"] {
   margin: 0 auto;
   width: 100%;
 }
+
+.entry-kind.kind-revert {
+  background: var(--changed-soft);
+  color: var(--changed);
+  box-shadow: inset 0 0 0 1px var(--changed);
+}
+
+.entry-kind.kind-restore {
+  background: var(--created-soft);
+  color: var(--created);
+  box-shadow: inset 0 0 0 1px var(--created);
+}
+
+.op-revert::before {
+  color: var(--changed);
+  -webkit-mask-image: url("icons/clock.svg");
+  mask-image: url("icons/clock.svg");
+}
+
+.op-restore::before {
+  color: var(--created);
+  -webkit-mask-image: url("icons/plus.svg");
+  mask-image: url("icons/plus.svg");
+}
+
+.entry-undo {
+  margin: 0.2rem 0 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.undo-link {
+  font-weight: 600;
+}
+
+.entry-ref {
+  margin-left: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.undo-table tr:not(.writes) td.old,
+.undo-table tr:not(.writes) td.new {
+  background: transparent;
+}
+
+.undo-table .undo-note {
+  color: var(--muted);
+}
+
+.undo-table td.field-error {
+  color: var(--danger);
+}
+
+.undo-problems {
+  margin: 0.4rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.undo-form {
+  margin-top: 1rem;
+}
+
+.undo-related {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 1rem 0 0;
+  font-weight: 600;
+}

@@ -365,6 +365,10 @@ def parse_field(field: FieldInfo, raw: str | None, zone: tzinfo = UTC) -> Any:
     return parse(field, text)
 
 
+def writable_field(info: FieldInfo, is_new: bool = False) -> FormField:
+    return FormField(info=info, widget=_widget(info), readonly=False, is_new=is_new)
+
+
 def form_fields(admin: BoundAdmin, sensitive: set[str], *, is_new: bool, view_only: bool) -> list[FormField]:
     by_name = {info.name: info for info in admin.fields}
     hidden = set(sensitive) | admin.sensitive
@@ -483,6 +487,68 @@ def _value_text(info: FieldInfo, value: Any, zone: tzinfo = UTC) -> str:
         return str(value)
     except Exception:
         return ""
+
+
+UNREADABLE = "The stored value cannot be read."
+
+
+def stored_text(info: FieldInfo, stored: Any) -> str:
+    try:
+        return _stored_text(info, stored)
+    except (ValueError, TypeError, ArithmeticError, OverflowError):
+        raise ValueError(UNREADABLE) from None
+
+
+def _stored_text(info: FieldInfo, stored: Any) -> str:
+    if stored is None:
+        return ""
+    kind = info.type
+    if kind is FieldType.FK:
+        if not (isinstance(stored, dict) and "pk" in stored):
+            raise ValueError(stored)
+        return _scalar_text(stored["pk"])
+    if kind is FieldType.ENUM:
+        if isinstance(stored, dict) and set(stored) == {"value", "label"}:
+            stored = stored["value"]
+        return _scalar_text(stored)
+    if kind is FieldType.BOOL:
+        if not isinstance(stored, bool):
+            raise ValueError(stored)
+        return _value_text(info, stored)
+    if kind is FieldType.JSON:
+        return _json_text(stored)
+    if kind is FieldType.DATETIME:
+        value = datetime.fromisoformat(_string(stored))
+        if value.utcoffset() is None:
+            return _datetime_text(value)
+        return value.astimezone(UTC).isoformat()
+    if kind is FieldType.TIME:
+        return _time_text(time.fromisoformat(_string(stored)))
+    if kind is FieldType.DATE:
+        return date.fromisoformat(_string(stored)).isoformat()
+    if kind is FieldType.DECIMAL:
+        return _decimal_text(Decimal(_scalar_text(stored)))
+    if kind is FieldType.FLOAT:
+        if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+            raise ValueError(stored)
+        return _float_text(float(stored))
+    if kind is FieldType.INT:
+        return _scalar_text(stored)
+    if kind in (FieldType.STR, FieldType.TEXT, FieldType.UUID):
+        return _string(stored)
+    raise ValueError(kind)
+
+
+def _string(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(value)
+    return value
+
+
+def _scalar_text(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(value)
+    return str(value)
 
 
 def _raw_value(field: FormField, raw_row: dict[str, Any]) -> Any:

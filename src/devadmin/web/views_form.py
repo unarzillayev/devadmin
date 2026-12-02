@@ -24,7 +24,7 @@ from devadmin.core.forms import (
 from devadmin.core.listing import BadRequest, ListParams, build_query
 from devadmin.core.options import ModelAdmin
 from devadmin.core.values import parse_scalar
-from devadmin.web import views_delete, views_export, views_history
+from devadmin.web import views_delete, views_export, views_history, views_undo
 from devadmin.web.deps import (
     client_address,
     ctx_of,
@@ -394,11 +394,18 @@ def _overridden(admin: BoundAdmin) -> bool:
     return type(admin.options).save_model is not ModelAdmin.save_model
 
 
-async def _write(request: Request, admin: BoundAdmin, obj: Any | None, data: dict[str, Any]) -> Saved:
+async def _write(
+    request: Request,
+    admin: BoundAdmin,
+    obj: Any | None,
+    data: dict[str, Any],
+    meta: dict | None = None,
+    verb: str | None = None,
+) -> Saved:
     try:
         if not _overridden(admin) or admin.options.transactional:
-            return await _write_in_transaction(request, admin, obj, data)
-        return await _write_through_service(request, admin, obj, data)
+            return await _write_in_transaction(request, admin, obj, data, meta, verb)
+        return await _write_through_service(request, admin, obj, data, meta, verb)
     except _SaveFailed as failed:
         cause = failed.__cause__ or failed
         logger.error("save_model of %s raised", admin.info.key, exc_info=cause)
@@ -438,11 +445,11 @@ async def _reload(request: Request, admin: BoundAdmin, obj: Any | None) -> Any |
     return await adapter.get(admin.info.model, pk)
 
 
-async def _record(request: Request, saved: Any, before: dict | None) -> None:
+async def _record(request: Request, saved: Any, before: dict | None, meta: dict | None = None) -> None:
     ctx = ctx_of(request)
     kind = "create" if before is None else "update"
     async with ctx.history.action(
-        actor=ctx.actor, summary="", kind=kind, source="panel", ip=client_address(request)
+        actor=ctx.actor, summary="", kind=kind, source="panel", ip=client_address(request), meta=meta
     ) as act:
         if before is None:
             await act.record_create(saved)
@@ -450,12 +457,19 @@ async def _record(request: Request, saved: Any, before: dict | None) -> None:
             await act.record_update(saved, before=before)
 
 
-def _done(admin: BoundAdmin, request: Request, saved: Any, is_new: bool) -> str:
+def _done(admin: BoundAdmin, request: Request, saved: Any, is_new: bool, verb: str | None = None) -> str:
     text = short_repr(ctx_of(request).adapter.repr_of(saved))
-    return f'{admin.label} "{text}" was {"added" if is_new else "changed"}.'
+    return f'{admin.label} "{text}" was {verb or ("added" if is_new else "changed")}.'
 
 
-async def _write_in_transaction(request: Request, admin: BoundAdmin, obj: Any | None, data: dict[str, Any]) -> Saved:
+async def _write_in_transaction(
+    request: Request,
+    admin: BoundAdmin,
+    obj: Any | None,
+    data: dict[str, Any],
+    meta: dict | None = None,
+    verb: str | None = None,
+) -> Saved:
     ctx = ctx_of(request)
     is_new = obj is None
     async with ctx.adapter.atomic():
@@ -471,8 +485,8 @@ async def _write_in_transaction(request: Request, admin: BoundAdmin, obj: Any | 
             if is_new:
                 raise _NotCreated()
             raise HTTPException(404)
-        await _record(request, saved, before)
-    return Saved(saved, _done(admin, request, saved, is_new))
+        await _record(request, saved, before, meta)
+    return Saved(saved, _done(admin, request, saved, is_new, verb))
 
 
 def _no_object(admin: BoundAdmin) -> str:
@@ -480,7 +494,12 @@ def _no_object(admin: BoundAdmin) -> str:
 
 
 async def _write_through_service(
-    request: Request, admin: BoundAdmin, obj: Any | None, data: dict[str, Any]
+    request: Request,
+    admin: BoundAdmin,
+    obj: Any | None,
+    data: dict[str, Any],
+    meta: dict | None = None,
+    verb: str | None = None,
 ) -> Saved:
     ctx = ctx_of(request)
     is_new = obj is None
@@ -495,13 +514,13 @@ async def _write_through_service(
             text = short_repr(ctx.adapter.repr_of(written))
             message = f'{admin.label} "{text}" was saved, but it could not be found afterwards, so no history was recorded.'
             return Saved(None, message)
-        await _record(request, saved, before)
+        await _record(request, saved, before, meta)
     except Exception:
         logger.exception("the history entry for a saved %s could not be written", admin.info.key)
         text = short_repr(ctx.adapter.repr_of(saved if saved is not None else written))
-        state = "added" if is_new else "changed"
+        state = verb or ("added" if is_new else "changed")
         return Saved(saved, f'{admin.label} "{text}" was {state}, but its history entry could not be written.')
-    return Saved(saved, _done(admin, request, saved, is_new))
+    return Saved(saved, _done(admin, request, saved, is_new, verb))
 
 
 def _autocomplete_field(admin: BoundAdmin, name: str) -> FieldInfo:
@@ -545,6 +564,7 @@ OBJECT_VIEWS: dict[str, tuple[frozenset[str], ObjectView]] = {
     "delete": (frozenset({"GET", "POST"}), views_delete.delete_page),
     "history": (frozenset({"GET"}), views_history.history_page),
 }
+ENTRY_METHODS = frozenset({"GET", "POST"})
 MODEL_VIEWS: dict[str, tuple[frozenset[str], Callable[[Request, str], Awaitable[Response]]]] = {
     "add": (frozenset({"GET", "POST"}), add_page),
     "autocomplete": (frozenset({"GET"}), autocomplete),
@@ -572,4 +592,7 @@ async def model_pages(request: Request, key: str, rest: str) -> Response:
         methods, object_view = OBJECT_VIEWS[tail[1]]
         _allowed(methods, request)
         return await object_view(request, key, tail[0])
+    if len(tail) == 4 and tail[1] == "history" and tail[3] in views_undo.ENTRY_VIEWS:
+        _allowed(ENTRY_METHODS, request)
+        return await views_undo.ENTRY_VIEWS[tail[3]](request, key, tail[0], tail[2])
     raise HTTPException(404)

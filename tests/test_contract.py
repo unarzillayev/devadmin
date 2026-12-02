@@ -3,7 +3,7 @@ import sys
 
 from devadmin.adapters.base import FieldType
 
-CORE_MODULES = ["devadmin.adapters.base", "devadmin.history.diff", "devadmin.history", "devadmin.history.service", "devadmin.history.render", "devadmin.core.site", "devadmin.core.listing", "devadmin.core.forms", "devadmin.core.values", "devadmin.auth", "devadmin.auth.session", "devadmin.auth.csrf", "devadmin.auth.login", "devadmin.auth.ip", "devadmin.web.app"]
+CORE_MODULES = ["devadmin.adapters.base", "devadmin.history.diff", "devadmin.history", "devadmin.history.service", "devadmin.history.render", "devadmin.core.site", "devadmin.core.listing", "devadmin.core.forms", "devadmin.core.values", "devadmin.core.undo", "devadmin.auth", "devadmin.auth.session", "devadmin.auth.csrf", "devadmin.auth.login", "devadmin.auth.ip", "devadmin.web.app"]
 
 
 def test_core_packages_do_not_import_tortoise():

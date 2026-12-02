@@ -167,12 +167,18 @@ async def get(model: type[Model], pk: Any) -> Any | None:
     return await model.get_or_none(**{model._meta.pk_attr: pk})
 
 
-def _attributes(model: type[Model], data: dict[str, Any], allow_pk: bool) -> dict[str, tuple[str, Any]]:
+_NOT_RESTORABLE = frozenset({FieldType.M2M, FieldType.UNSUPPORTED})
+
+
+def _attributes(
+    model: type[Model], data: dict[str, Any], allow_pk: bool, restoring: bool = False
+) -> dict[str, tuple[str, Any]]:
     fields = _fields(model)
     attributes = {}
     for name, value in data.items():
         info = fields.get(name)
-        if info is None or not info.editable:
+        writable = info is not None and (info.type not in _NOT_RESTORABLE if restoring else info.editable)
+        if not writable:
             raise ValueError(f"{name!r} is not a writable field of {model.__name__}")
         if info.pk and not allow_pk:
             raise ValueError(f"the primary key {name!r} of {model.__name__} cannot be changed")
@@ -249,7 +255,51 @@ async def _save(obj: Model, texts: dict[str, tuple[str, str]], update_fields: li
 
 
 async def create(model: type[Model], data: dict[str, Any]) -> Any:
-    attributes = _attributes(model, data, allow_pk=True)
+    return await _insert(model, _attributes(model, data, allow_pk=True))
+
+
+async def restore(model: type[Model], data: dict[str, Any]) -> Any:
+    key = next(info.name for info in describe(model) if info.pk)
+    if data.get(key) is None:
+        raise ValueError(f"restoring a {model.__name__} needs its primary key")
+    obj = await _insert(model, _attributes(model, data, allow_pk=True, restoring=True))
+    await _advance_key_sequence(model, obj.pk)
+    return obj
+
+
+async def _advance_key_sequence(model: type[Model], key: Any) -> None:
+    connection = model._meta.db
+    field = model._meta.pk
+    if connection.capabilities.dialect != "postgres" or not field.generated:
+        return
+    if not isinstance(key, int) or isinstance(key, bool):
+        return
+    table = _quoted(model._meta.db_table)
+    if model._meta.schema:
+        table = f"{_quoted(model._meta.schema)}.{table}"
+    column = model._meta.fields_db_projection[model._meta.pk_attr]
+    found = await connection.execute_query_dict(
+        f"SELECT pg_get_serial_sequence({_literal(table)}, {_literal(column)}) AS name"
+    )
+    name = found[0]["name"] if found else None
+    if not name:
+        return
+    state = await connection.execute_query_dict(f"SELECT last_value, is_called FROM {name}")
+    last, called = state[0]["last_value"], state[0]["is_called"]
+    following = last + 1 if called else last
+    if key >= following:
+        await connection.execute_query(f"SELECT setval({_literal(name)}, {int(key)}, true)")
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _literal(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+async def _insert(model: type[Model], attributes: dict[str, tuple[str, Any]]) -> Any:
     json_names = _json_names(model)
     strings = {name for name, (_, value) in attributes.items() if name in json_names and isinstance(value, str)}
     written = {name: value for name, (_, value) in attributes.items()}

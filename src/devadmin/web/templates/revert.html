@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Revert · {{ object_repr }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ object_link }}">{{ object_repr }}</a> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ history_link }}">History</a> <span class="crumb-sep" aria-hidden="true"></span> <span>Revert</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Revert a change of {{ admin.label|lower }} {{ object_repr }}</h1>
+</div>
+<p>Action #{{ action_id }} of {{ when }} by {{ actor }} changed the fields below. Reverting writes back the values they had before it, through the same checks as the change form. The current values are shown so you can see what would be overwritten.</p>
+{% if form_error %}<div class="form-errors" role="alert"><p>{{ form_error }}</p></div>{% endif %}
+{% if has_errors %}<div class="form-errors" role="alert"><p>This change cannot be reverted. Nothing was written.</p></div>{% endif %}
+<div class="table-wrap">
+<table class="diff undo-table">
+  <thead><tr><th scope="col">Field</th><th scope="col">Current value</th><th scope="col">Value to write</th><th scope="col">Note</th></tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr class="undo-row{% if row.writes %} writes{% endif %}{% if row.error %} has-error{% endif %}"><th scope="row">{{ row.label }}{% if row.removed %} <span class="removed">(removed)</span>{% endif %}</th>{% if row.hidden %}<td class="sensitive" colspan="2">not stored</td>{% else %}<td class="old"><span class="value">{{ row.current }}</span></td><td class="new"><span class="value">{{ row.target }}</span></td>{% endif %}<td class="{{ 'field-error' if row.error else 'undo-note' }}">{{ row.note }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if can_submit %}
+<form class="delete-form" method="post" action="{{ action }}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <button type="submit" class="button primary">Yes, revert</button>
+  <a class="button" href="{{ history_link }}">Cancel</a>
+</form>
+{% else %}
+{% if not has_errors %}<p class="notice">Nothing can be reverted: every field of that change already has its old value or cannot be written here.</p>{% endif %}
+<p><a class="button" href="{{ history_link }}">Back</a></p>
+{% endif %}
+<p class="zone-note">Date-times are in {{ zone }}.</p>
+{% endblock %}

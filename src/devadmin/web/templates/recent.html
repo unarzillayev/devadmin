@@ -16,6 +16,8 @@
     {% endfor %}
     {% if entry.more %}<li class="change-more">and {{ entry.more }} more</li>{% endif %}
   </ul>
+  {% set restorable = entry.lines|selectattr("restore_link")|list %}
+  {% if restorable %}<p class="entry-undo">Restore: {% for line in restorable %}<a class="undo-link undo-restore" href="{{ line.restore_link }}">{{ line.model }} {{ line.text }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
   {% endif %}
 </article>
 {% else %}

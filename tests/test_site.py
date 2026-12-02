@@ -853,6 +853,9 @@ class FakeAdapter:
     async def query_keys(self, model, query, limit):
         return []
 
+    async def restore(self, model, data):
+        raise NotImplementedError
+
 
 def _fake_site(overrides=None) -> Site:
     config = AdminConfig(

@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
+from devadmin.adapters.base import Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
 from devadmin.core.listing import BadRequest, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
@@ -48,6 +49,8 @@ class ChangeView:
     op: str
     note: str
     rows: list[RowView]
+    undo_text: str = ""
+    undo_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,7 @@ class ChangeLine:
     model: str
     text: str
     link: str | None
+    restore_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,8 @@ class EntryView:
     changes: list[ChangeView]
     lines: list[ChangeLine]
     more: int
+    action_id: int = 0
+    ref_link: str | None = None
 
 
 def _quote(value: str) -> str:
@@ -106,6 +112,36 @@ def _row_view(row: DiffRow) -> RowView:
     return RowView(row.label, row.removed, row.sensitive, _shown(row.old), _shown(row.new))
 
 
+_UNDO_KINDS = {"revert": "update", "restore": "create"}
+
+
+def undo_reference(entry: HistoryEntry) -> tuple[str, int, Any] | None:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    if entry.source != "panel":
+        return None
+    for name, kind in _UNDO_KINDS.items():
+        reference = meta.get(name)
+        if entry.kind != kind or not isinstance(reference, dict):
+            continue
+        action = reference.get("action")
+        if isinstance(action, int) and not isinstance(action, bool) and action > 0:
+            return name, action, reference.get("at")
+    return None
+
+
+def _undo_summary(name: str, action: int, at: Any, zone: tzinfo) -> str:
+    moment = None
+    if isinstance(at, str):
+        try:
+            moment = datetime.fromisoformat(at)
+        except ValueError:
+            moment = None
+    when = f" of {_when(moment, zone)[0]}" if isinstance(moment, datetime) else ""
+    if name == "revert":
+        return f"Reverts the change of action #{action}{when}."
+    return f"Restores what action #{action}{when} deleted."
+
+
 def _entry(
     entry: HistoryEntry,
     changes: list[ChangeView],
@@ -113,25 +149,53 @@ def _entry(
     more: int,
     zone: tzinfo,
     summary: str | None = None,
+    ref_link: str | None = None,
 ) -> EntryView:
     date, iso = _when(entry.created_at, zone)
+    kind = printable_line(entry.kind)
+    undo = undo_reference(entry)
+    if undo is not None:
+        kind = undo[0]
+        if summary is None and not entry.summary:
+            summary = _undo_summary(*undo, zone)
     return EntryView(
         date=date,
         iso=iso,
         actor=printable_line(entry.actor_repr),
-        kind=printable_line(entry.kind),
+        kind=kind,
         source=printable_line(entry.source),
         summary=printable_line(entry.summary or "") if summary is None else summary,
         changes=changes,
         lines=lines,
         more=more,
+        action_id=entry.action_id,
+        ref_link=ref_link,
     )
 
 
-def _change_view(entry: HistoryEntry, change: ChangeRecord, admin: BoundAdmin, zone: tzinfo) -> ChangeView:
+def _change_view(
+    entry: HistoryEntry,
+    change: ChangeRecord,
+    admin: BoundAdmin,
+    zone: tzinfo,
+    undo: tuple[str, str | None] = ("", None),
+) -> ChangeView:
     op = printable_line(change.op)
     note = f"This object was {_PAST.get(change.op, op)} by this action." if change.op != entry.kind else ""
-    return ChangeView(op, note, [_row_view(row) for row in render_change(change, admin.fields, zone)])
+    rows = [_row_view(row) for row in render_change(change, admin.fields, zone)]
+    return ChangeView(op, note, rows, undo[0], undo[1])
+
+
+def _undo_link(
+    request: Request, entry: HistoryEntry, change: ChangeRecord, key: str, pk: Any, revert: bool, restore: bool
+) -> tuple[str, str | None]:
+    if len(entry.changes) != 1:
+        return "", None
+    if change.op == "update" and revert:
+        return "Revert", url(request, "m", key, pk, "history", entry.action_id, "revert")
+    if change.op == "delete" and restore:
+        return "Restore", url(request, "m", key, pk, "history", entry.action_id, "restore")
+    return "", None
 
 
 LOADED, GONE, UNLOADABLE = "loaded", "gone", "unloadable"
@@ -193,10 +257,18 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     found = await ctx.adapter.history.object_history(admin.info.key, object_pk, (page - 1) * PER_PAGE, PER_PAGE + 1)
     entries = found[:PER_PAGE]
     zone = ctx.site.zone
-    views = [
-        _entry(entry, [_change_view(entry, change, admin, zone) for change in entry.changes], [], 0, zone)
-        for entry in entries
-    ]
+    revert = state == LOADED and admin.options.has_change_permission(request, obj)
+    restore = state == GONE and admin.options.has_add_permission(request)
+    shown = {entry.action_id for entry in entries}
+    views = []
+    for entry in entries:
+        changes = [
+            _change_view(entry, change, admin, zone, _undo_link(request, entry, change, key, pk, revert, restore))
+            for change in entry.changes
+        ]
+        undo = undo_reference(entry)
+        ref_link = f"#action-{undo[1]}" if undo is not None and undo[1] in shown else None
+        views.append(_entry(entry, changes, [], 0, zone, ref_link=ref_link))
     stored_reprs = [change.object_repr for entry in entries for change in entry.changes if change.object_repr]
     object_text = _live_text(request, admin, obj) if state == LOADED else None
     if object_text is None:
@@ -234,14 +306,56 @@ class _Visible:
         return self.admins[model_key]
 
 
-def _line(request: Request, change: ChangeRecord, visible: _Visible) -> ChangeLine:
+def _line(
+    request: Request, entry: HistoryEntry, change: ChangeRecord, visible: _Visible, gone: set[tuple[str, str]]
+) -> ChangeLine:
     op = printable_line(change.op)
     object_pk = printable_line(change.object_pk)
     admin = visible(change.model_key) if isinstance(change.model_key, str) else None
     if admin is None:
         return ChangeLine(op, printable_line(change.model_key), f"#{object_pk}", None)
     text = printable_line(change.object_repr) if change.object_repr else f"#{object_pk}"
-    return ChangeLine(op, admin.label, text, url(request, "m", change.model_key, change.object_pk, "history"))
+    restore_link = None
+    if change.op == "delete" and (change.model_key, change.object_pk) in gone:
+        restore_link = url(request, "m", change.model_key, change.object_pk, "history", entry.action_id, "restore")
+    link = url(request, "m", change.model_key, change.object_pk, "history")
+    return ChangeLine(op, admin.label, text, link, restore_link)
+
+
+def _restorable(request: Request, admin: BoundAdmin | None) -> bool:
+    return admin is not None and admin.options.has_add_permission(request) and not _object_dependent_view(admin)
+
+
+async def _gone(
+    request: Request, entries: list[HistoryEntry], line_limit: int, visible: _Visible
+) -> set[tuple[str, str]]:
+    wanted: dict[str, list[str]] = {}
+    for entry in entries:
+        for change in entry.changes[:line_limit]:
+            if change.op != "delete" or not isinstance(change.model_key, str) or not isinstance(change.object_pk, str):
+                continue
+            if _restorable(request, visible(change.model_key)):
+                wanted.setdefault(change.model_key, []).append(change.object_pk)
+    adapter = ctx_of(request).adapter
+    gone = set()
+    for model_key, texts in wanted.items():
+        admin = visible(model_key)
+        keys = {}
+        for text in dict.fromkeys(texts):
+            try:
+                keys[text] = parse_key(request, admin, text)
+            except ValueError:
+                continue
+        if not keys:
+            continue
+        query = Query(filters=[Filter(admin.pk.name, "in", list(keys.values()))], search=[], ordering=[], joins=[])
+        try:
+            rows = await adapter.query(admin.info.model, query, 0, len(keys))
+        except RejectedValue:
+            continue
+        present = {adapter.pk_of(row) for row in rows}
+        gone.update((model_key, text) for text, key in keys.items() if key not in present)
+    return gone
 
 
 def _count(value: Any) -> int | None:
@@ -285,12 +399,15 @@ def _export_summary(meta: dict, visible: _Visible) -> str:
     return f"{text} ({query})" if query else text
 
 
-def _recent_views(request: Request, entries: list[HistoryEntry], line_limit: int) -> list[Any]:
+async def _recent_views(
+    request: Request, entries: list[HistoryEntry], line_limit: int, restore_links: bool = False
+) -> list[Any]:
     visible = _Visible(request)
     zone = ctx_of(request).site.zone
+    gone = await _gone(request, entries, line_limit, visible) if restore_links else set()
     views = []
     for entry in entries:
-        lines = [_line(request, change, visible) for change in entry.changes[:line_limit]]
+        lines = [_line(request, entry, change, visible, gone) for change in entry.changes[:line_limit]]
         summary = None
         if entry.kind == "export" and entry.source == "panel":
             summary = _export_summary(entry.meta if isinstance(entry.meta, dict) else {}, visible)
@@ -300,7 +417,7 @@ def _recent_views(request: Request, entries: list[HistoryEntry], line_limit: int
 
 async def recent_entries(request: Request, limit: int) -> list[Any]:
     found = await ctx_of(request).adapter.history.recent(0, limit)
-    return _recent_views(request, found, HOME_CHANGE_LINES)
+    return await _recent_views(request, found, HOME_CHANGE_LINES)
 
 
 @router.get("/history")
@@ -308,7 +425,7 @@ async def recent_page(request: Request) -> Response:
     ctx = ctx_of(request)
     page = page_number(request)
     found = await ctx.adapter.history.recent((page - 1) * PER_PAGE, PER_PAGE + 1)
-    views = _recent_views(request, found[:PER_PAGE], CHANGE_LINES)
+    views = await _recent_views(request, found[:PER_PAGE], CHANGE_LINES, restore_links=True)
     return render(
         request,
         "recent.html",

@@ -62,6 +62,9 @@ class TortoiseAdapter:
     async def create(self, model: Any, data: dict[str, Any]) -> Any:
         return await queries.create(model, data)
 
+    async def restore(self, model: Any, data: dict[str, Any]) -> Any:
+        return await queries.restore(model, data)
+
     async def update(self, obj: Any, data: dict[str, Any]) -> Any:
         return await queries.update(obj, data)
 

@@ -1079,3 +1079,35 @@ async def test_query_keys_of_uuid_and_one_to_one_keys(kinds_db, adapter):
     assert await adapter.query_keys(Gadget, _query(), 5) == [gadget.id]
     [profile] = await adapter.query(Profile, _query(), 0, 5)
     assert await adapter.query_keys(Profile, _query(), 5) == [adapter.pk_of(profile)]
+
+
+async def test_restore_inserts_the_given_key_and_automatic_values(kinds_db, adapter):
+    created_at = datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
+    key = uuid.uuid4()
+    gadget = await adapter.restore(Gadget, {"id": key, "code": "r", "count": 2, "created_at": created_at})
+    saved = await Gadget.get(id=key)
+    assert gadget.id == key and (saved.code, saved.count, saved.created_at) == ("r", 2, created_at)
+
+
+async def test_restore_keeps_a_generated_key(db, adapter, author):
+    restored = await adapter.restore(Author, {"id": 41, "name": "Back"})
+    assert restored.id == 41 and (await Author.get(id=41)).name == "Back"
+    assert (await Author.create(name="Next")).id == 42
+
+
+@pytest.mark.parametrize("data, message", [
+    ({"name": "No key"}, "needs its primary key"),
+    ({"id": 5, "books": []}, "not a writable field"),
+    ({"id": 5, "nope": 1}, "not a writable field"),
+])
+async def test_restore_refuses_what_it_cannot_write(db, adapter, data, message):
+    with pytest.raises(ValueError, match=message):
+        await adapter.restore(Author, data)
+    assert not await Author.exists()
+
+
+async def test_restore_checks_required_values_and_numbers(db, adapter, author):
+    with pytest.raises(RejectedValue, match="Name is required"):
+        await adapter.restore(Author, {"id": 5, "name": None})
+    with pytest.raises(RejectedValue, match="Price is out of range"):
+        await adapter.restore(Book, {"id": 5, "title": "t", "isbn": "i", "price": Decimal("1" * 40), "status": Status.draft, "author": author.id})

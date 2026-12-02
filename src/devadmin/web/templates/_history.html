@@ -5,7 +5,7 @@
   <span class="entry-kind kind-{{ entry.kind }}">{{ entry.kind }}</span>
   <span class="entry-source">{{ entry.source }}</span>
 </header>
-{% if entry.summary %}<p class="entry-summary">{{ entry.summary }}</p>{% endif %}
+{% if entry.summary %}<p class="entry-summary">{{ entry.summary }}{% if entry.ref_link %} <a class="entry-ref" href="{{ entry.ref_link }}">Show it</a>{% endif %}</p>{% endif %}
 {%- endmacro %}
 
 {% macro zone_note(entries, zone) -%}

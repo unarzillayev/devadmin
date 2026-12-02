@@ -787,3 +787,18 @@ def test_bound_returns_what_is_bound(history):
     assert devadmin.history._bound is history
     devadmin.history.bind(None)
     assert devadmin.history.bound() is None and devadmin.history._bound is None
+
+
+async def test_one_action_is_read_with_all_its_changes(db, adapter):
+    action = ActionRecord(actor_id=None, actor_repr="system", kind="delete", summary="", source="panel", ip=None, meta={"a": 1})
+    changes = [
+        ChangeRecord("models.Author", "1", "Leo", "delete", {}, {"name": "Leo"}, {}),
+        ChangeRecord("models.Book", "2", "Old", "delete", {}, {"title": "Old"}, {}),
+    ]
+    action_id = await adapter.history.insert(action, changes)
+    other = await adapter.history.insert(action, [ChangeRecord("models.Book", "3", "x", "delete", {}, {}, {})])
+    entry = await adapter.history.action(action_id)
+    assert isinstance(entry, HistoryEntry) and entry.action_id == action_id and entry.meta == {"a": 1}
+    assert [(change.model_key, change.object_pk) for change in entry.changes] == [("models.Author", "1"), ("models.Book", "2")]
+    assert (await adapter.history.action(other)).changes[0].object_pk == "3"
+    assert await adapter.history.action(other + 1) is None

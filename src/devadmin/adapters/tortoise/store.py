@@ -59,6 +59,12 @@ class TortoiseHistoryStore:
         actions = await DevadminAction.all().using_db(connection).order_by("-id").offset(offset).limit(limit)
         return await _entries(connection, actions, {})
 
+    async def action(self, action_id: int) -> HistoryEntry | None:
+        connection = connections.get(self._connection_name())
+        actions = await DevadminAction.filter(id=action_id).using_db(connection)
+        found = await _entries(connection, actions, {})
+        return found[0] if found else None
+
     async def purge(self, older_than: datetime, batch: int = 500) -> int:
         if older_than.utcoffset() is None:
             raise ValueError("older_than must be an aware datetime")
