@@ -10,18 +10,23 @@ Added
   apply to them. Links to rows the user may not see are shown by key and kept. A field with more than
   500 links is read-only.
 - Link changes are written in the same transaction as the object and recorded in its history entry as
-  the field's old and new sets, with the names of the linked rows. History pages show what was added
-  and removed.
+  the field's old and new sets, with the names of the linked rows. The exception is a model whose
+  overridden `save_model` is not `transactional`: that method commits on its own first, and the links
+  and the history entry follow in a second transaction. A form applies only what its user changed
+  relative to what the page showed. History pages show what was added and removed.
 - A delete records the links the database removes with each deleted object, on both sides of the
   relation. A restore puts them back where both ends exist and the user may edit them; a revert puts a
   many-to-many field back to its old set. Links that cannot be put back are listed, never blocking.
+  One delete records at most 20 000 linked rows; objects beyond that are listed in the action's `meta`
+  as `links_unrecorded`.
 - The many-to-many autocomplete, the rows a form may link to and the link names on history pages apply
   the target's row scope and its `has_view_permission(request, obj)`.
 
 Changed
 
 - An overridden `save_model` never receives many-to-many links in `data`; the panel writes them after it
-  returns, and does not call it when only links changed.
+  returns. A save that changes only links does not call `save_model` at all, so side effects run there
+  do not happen for it.
 - An adapter must provide `link_fields`, `count_links`, `read_links`, `add_links` and `remove_links`.
   This concerns only adapters written outside this package.
 

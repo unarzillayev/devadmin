@@ -143,8 +143,6 @@
           if (active >= 0 && results[active]) {
             pick(results[active]);
           }
-        } else if (handlers.many) {
-          event.preventDefault();
         }
       } else if (event.key === "Escape") {
         if (!list.hidden) {
@@ -218,7 +216,6 @@
       restore: function () {
         visible.value = chosenText;
       },
-      many: false,
     });
 
     if (wrapper.hasAttribute("data-nullable")) {
@@ -244,7 +241,12 @@
     if (!visible || !name || !list) {
       return;
     }
-    visible.removeAttribute("name");
+    var room = parseInt(wrapper.getAttribute("data-room") || "0", 10);
+    var full = document.createElement("span");
+    full.className = "hint link-note";
+    full.textContent = "No more links can be added to this field in one save; save the form first.";
+    full.hidden = true;
+    wrapper.appendChild(full);
 
     function add(id, text) {
       var boxes = list.querySelectorAll("input[type=checkbox]");
@@ -254,6 +256,11 @@
           return;
         }
       }
+      if (room <= 0) {
+        full.hidden = false;
+        return;
+      }
+      room -= 1;
       var item = document.createElement("li");
       var label = document.createElement("label");
       label.className = "check";
@@ -278,7 +285,6 @@
       },
       focus: function () {},
       restore: function () {},
-      many: true,
     });
   }
 

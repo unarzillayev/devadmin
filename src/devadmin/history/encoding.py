@@ -68,10 +68,17 @@ def _link_order(item: dict) -> tuple[int, Any]:
     return 1, safe_text(pk)
 
 
+LINK_REPR_LIMIT = 100
+
+
+def _short(text: str) -> str:
+    return text if len(text) <= LINK_REPR_LIMIT else text[: LINK_REPR_LIMIT - 1] + "…"
+
+
 def encode_links(items: list[tuple[Any, str | None]]) -> list[dict[str, Any]]:
     encoded: dict[str, dict[str, Any]] = {}
     for key, text in items:
-        entry = {"pk": encode_key(key), "repr": None if text is None else safe_text(text)}
+        entry = {"pk": encode_key(key), "repr": None if text is None else _short(safe_text(text))}
         encoded.setdefault(safe_text(entry["pk"]), entry)
     return sorted(encoded.values(), key=_link_order)
 

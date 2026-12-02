@@ -11,6 +11,7 @@ from devadmin.adapters.tortoise.introspect import _key_field, model_key
 from devadmin.adapters.tortoise.related import _removed_with_its_ends
 
 BATCH = 500
+WRITE_BATCH = 400
 
 Side = Literal["owner", "target"]
 
@@ -55,8 +56,8 @@ def _sides(model: type[Model], field: ManyToManyFieldInstance, side: Side) -> tu
     return (model, field.related_model) if side == "owner" else (field.related_model, model)
 
 
-def _chunks(values: list[Any]) -> list[list[Any]]:
-    return [values[start : start + BATCH] for start in range(0, len(values), BATCH)]
+def _chunks(values: list[Any], size: int = BATCH) -> list[list[Any]]:
+    return [values[start : start + size] for start in range(0, len(values), size)]
 
 
 async def count_links(model: type[Model], name: str, keys: list[Any], side: Side) -> dict[Any, int]:
@@ -119,9 +120,10 @@ async def add_links(model: type[Model], name: str, pk: Any, targets: list[Any]) 
             .where((table[field.backward_key] == owner) & table[field.forward_key].isin(chunk))
         )
         rows = await db.execute_query_dict(*statement.get_parameterized_sql())
-        existing.update(_stored(field.related_model, [_loaded(field.related_model, row[field.forward_key]) for row in rows]))
+        loaded = [_loaded(field.related_model, row[field.forward_key]) for row in rows]
+        existing.update(_stored(field.related_model, loaded))
     missing = [value for value in wanted if value not in existing]
-    for chunk in _chunks(missing):
+    for chunk in _chunks(missing, WRITE_BATCH):
         statement = db.query_class.into(table).columns(table[field.backward_key], table[field.forward_key])
         for value in chunk:
             statement = statement.insert(owner, value)
@@ -137,7 +139,7 @@ async def remove_links(model: type[Model], name: str, pk: Any, targets: list[Any
     db = model._meta.db
     owner = _stored(model, [pk])[0]
     removed = 0
-    for chunk in _chunks(_stored(field.related_model, targets)):
+    for chunk in _chunks(_stored(field.related_model, targets), WRITE_BATCH):
         statement = (
             db.query_class.from_(table)
             .where((table[field.backward_key] == owner) & table[field.forward_key].isin(chunk))

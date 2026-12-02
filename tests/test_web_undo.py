@@ -1230,8 +1230,12 @@ async def test_the_reference_put_back_by_a_restore_can_be_reverted(logged_in, au
 
 
 async def test_checking_a_large_cascade_runs_a_bounded_number_of_queries(logged_in, author_with_30_books, adapter, count_queries):
+    from tests.app.models import Tag
+
+    first, second = await Tag.create(name="first"), await Tag.create(name="second")
     for book in await Book.filter(author_id=author_with_30_books.id):
         await Review.create(body="r", rating=1, book=book)
+        await book.tags.add(first, second)
     await _delete(logged_in, AUTHOR, author_with_30_books.id)
     deleted = await _latest(adapter)
     with count_queries() as counter:
@@ -1239,7 +1243,8 @@ async def test_checking_a_large_cascade_runs_a_bounded_number_of_queries(logged_
     text = _text(page)
     assert page.status_code == 200
     assert "Also restore the 30 rows removed with it and put back the 30 references to them that were cleared" in text
-    assert counter.count < 40
+    assert "60 links of the rows to restore will be put back." in text
+    assert counter.count < 15, counter.count
 
 
 LIMITED_ROLE = "devadmin_test_limited"
@@ -1803,3 +1808,37 @@ async def test_a_restored_peer_gets_links_back_on_both_sides(make_kinds_logged_i
     assert response.status_code == 303
     assert sorted(peer.name for peer in await ann.friends.all()) == ["ann", "bob"]
     assert [peer.name for peer in await bob.friends.all()] == ["ann"]
+
+
+async def test_a_revert_that_keeps_hidden_links_says_so(make_logged_in, book, adapter):
+    visible, secret = await Tag.create(name="visible"), await Tag.create(name="secret")
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await _set_tags(writer, book, [visible, secret])
+    changed = await _latest(adapter)
+    scoped = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": _ScopedTags})
+    path = _undo(BOOK, book.id, changed.action_id, "revert")
+    text = _text(await scoped.get(path))
+    assert "Will be written. 1 linked row you cannot see is kept." in text
+    assert (await post_form(scoped, path, {})).status_code == 303
+    assert await _tag_names(book) == ["secret"]
+
+
+async def test_a_restore_never_pushes_an_owner_past_the_link_bound(logged_in, book, adapter, monkeypatch):
+    import devadmin.web.views_undo
+
+    kept, first, second = [await Tag.create(name=name) for name in ("kept", "first", "second")]
+    await book.tags.add(kept, first, second)
+    response = await post_form(
+        logged_in,
+        "/dev-admin/m/models.Tag/action",
+        {"action": "delete_selected", "selected": [str(first.id), str(second.id)], "confirmed": "1"},
+    )
+    assert response.status_code == 303
+    deleted = await _latest(adapter)
+    monkeypatch.setattr(devadmin.web.views_undo, "MAX_LINKS", 2)
+    path = _undo("/dev-admin/m/models.Tag", first.id, deleted.action_id, "restore")
+    response = await post_form(logged_in, path, {"_others": "1"})
+    assert response.status_code == 303
+    assert await Tag.filter(id__in=[first.id, second.id]).count() == 2
+    assert await _tag_names(book) == ["first", "kept"]
+    assert "1 link was put back. 1 link was left out." in _text(await logged_in.get(response.headers["location"]))

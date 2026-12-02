@@ -1496,3 +1496,32 @@ async def test_self_referential_links_are_recorded_on_both_sides(make_kinds_logg
         {"model": "kinds.Peer", "field": "friends", "rows": [{"pk": bob.id, "repr": "bob"}]}
     ]
     assert await bob.friends.all() == []
+
+
+async def test_a_delete_stops_recording_links_past_the_cap_and_says_so(logged_in, books, adapter, monkeypatch):
+    import devadmin.web.links
+
+    monkeypatch.setattr(devadmin.web.links, "MAX_RECORDED_LINKS", 2)
+    third = await Tag.create(name="third")
+    await books[1].tags.add(third)
+    await books[4].tags.add(third)
+    author = await books[0].author
+    response = await post_form(logged_in, f"/dev-admin/m/models.Author/{author.id}/delete", {})
+    assert response.status_code == 303
+    entry = (await adapter.history.recent(0, 1))[0]
+    changes = {(change.model_key, change.object_pk): change for change in entry.changes}
+    assert len(changes[("models.Book", str(books[0].id))].snapshot["tags"]) == 2
+    assert "tags" not in changes[("models.Book", str(books[1].id))].snapshot
+    assert entry.meta["links_unrecorded"] == [["models.Book", str(books[1].id)], ["models.Book", str(books[4].id)]]
+    page = await logged_in.get(f"/dev-admin/m/models.Book/{books[1].id}/history/{entry.action_id}/restore")
+    assert "the delete reached its limit of 20000 recorded links" in unescape(page.text)
+    assert "Links were not recorded for this entry" not in page.text
+
+
+async def test_stored_link_names_are_cut(logged_in, author, adapter):
+    book = await Book.create(title="T", isbn="cut", price=1, status="draft", author=author)
+    tag = await Tag.create(name="x" * 200)
+    await book.tags.add(tag)
+    await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/delete", {})
+    [change] = await _changes(adapter)
+    assert change.snapshot["tags"] == [{"pk": tag.id, "repr": "x" * 99 + "…"}]

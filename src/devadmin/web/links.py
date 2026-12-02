@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -9,8 +10,12 @@ from devadmin.adapters.base import FieldInfo, FieldType, Filter, LinkField, Quer
 from devadmin.core.binding import BoundAdmin
 from devadmin.core.forms import FormField
 from devadmin.core.links import (
-    LINK_BUDGET,
+    FORM_FIELDS,
+    FORM_MARGIN,
+    LINK_INPUTS,
+    MAX_KEY_TEXT,
     MAX_LINKS,
+    MAX_RECORDED_LINKS,
     NO_ROOM,
     OVER_LIMIT,
     TOO_MANY,
@@ -19,6 +24,8 @@ from devadmin.core.links import (
     missing_keys_message,
     plan_links,
     read_submitted,
+    resolve,
+    room_message,
     target_key,
 )
 from devadmin.core.listing import BadRequest, scoped_rows
@@ -30,6 +37,11 @@ from devadmin.web.deps import Ctx, ctx_of, parse_key
 
 BATCH = 500
 HISTORY_LINKS = 2 * MAX_LINKS
+SHOWN_PREFIX = "_shown."
+
+
+def shown_name(name: str) -> str:
+    return SHOWN_PREFIX + name
 
 
 class LazySchema(Mapping[str, Mapping[str, FieldInfo]]):
@@ -139,6 +151,7 @@ class LinkState:
     current: list[Any] = field(default_factory=list)
     names: dict[str, str] = field(default_factory=dict)
     blocked: str | None = None
+    room: int = 0
 
     @property
     def hidden(self) -> list[Any]:
@@ -159,7 +172,10 @@ async def load_states(
     ctx = ctx_of(request)
     schema = LazySchema(ctx.adapter)
     states: dict[str, LinkState] = {}
+    others = sum(1 for form_field in fields if not form_field.readonly and form_field.info.type is not FieldType.M2M)
+    budget = FORM_FIELDS - FORM_MARGIN - others
     used = 0
+    editable: list[LinkState] = []
     for form_field in link_form_fields(fields):
         info = form_field.info
         state = LinkState(info, link_target(request, info), target_key(schema, info))
@@ -172,12 +188,18 @@ async def load_states(
             state.blocked = TOO_MANY
         if state.target is not None and state.current:
             state.names = await choosable(request, state.target, state.current)
-        if not form_field.readonly and state.blocked is None:
-            if used + len(state.current) > LINK_BUDGET:
+        if not form_field.readonly and state.editable:
+            need = LINK_INPUTS + len(state.names)
+            if used + need > budget:
                 state.blocked = NO_ROOM
             else:
-                used += len(state.current)
+                used += need
+                editable.append(state)
         states[info.name] = state
+    if editable:
+        share = max(budget - used, 0) // len(editable)
+        for state in editable:
+            state.room = max(0, min(MAX_LINKS - len(state.current), share))
     return states
 
 
@@ -194,6 +216,24 @@ class LinkCheck:
     errors: dict[str, str] = field(default_factory=dict)
     wanted: dict[str, list[str]] = field(default_factory=dict)
     names: dict[str, dict[str, str]] = field(default_factory=dict)
+    shown: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _shown(form: Any, name: str) -> list[str] | None:
+    raw = form.get(shown_name(name))
+    if not isinstance(raw, str) or len(raw) > (MAX_KEY_TEXT + 8) * MAX_LINKS:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, list) or len(value) > MAX_LINKS or not all(isinstance(item, str) for item in value):
+        return None
+    return list(dict.fromkeys(value))
+
+
+def shown_value(texts: list[str]) -> str:
+    return json.dumps(texts, ensure_ascii=False)
 
 
 async def check_links(
@@ -209,21 +249,32 @@ async def check_links(
         submitted = read_submitted(list(form.getlist(name)), state.key, known)
         if not submitted.present:
             continue
-        check.wanted[name] = [key_text(key) for key in submitted.keys]
+        posted = _shown(form, name)
+        seen = set(state.names) if posted is None else set(posted)
+        check.shown[name] = list(state.names) if posted is None else posted
         linked = set(known)
-        new = [key for key in submitted.keys if key_text(key) not in linked]
-        found = await choosable(request, state.target, new) if new else {}
+        pending = [
+            candidate
+            for candidates in submitted.entries
+            for candidate in candidates
+            if key_text(candidate) not in linked and key_text(candidate) not in seen
+        ]
+        found = await choosable(request, state.target, pending) if pending else {}
+        keys, missing = resolve(submitted.entries, lambda text: text in linked or text in seen or text in found)
+        check.wanted[name] = [key_text(key) for key in keys]
         check.names[name] = found
         if submitted.bad:
             check.errors[name] = bad_keys_message(submitted.bad)
             continue
-        missing = [key for key in new if key_text(key) not in found]
         if missing:
             check.errors[name] = missing_keys_message(missing)
             continue
-        plan = plan_links(state.current, set(state.names), submitted.keys, lambda key: key_text(key) in found)
+        plan = plan_links(state.current, set(state.names), keys, lambda key: key_text(key) in found, seen)
         if len(plan.final) > MAX_LINKS:
             check.errors[name] = OVER_LIMIT
+            continue
+        if len(plan.add) > state.room:
+            check.errors[name] = room_message(state.room)
             continue
         if plan.add or plan.remove:
             check.changes[name] = LinkChange(form_field.info, plan.add, plan.remove)
@@ -240,6 +291,7 @@ async def apply_links(ctx: Ctx, model: Any, pk: Any, changes: Mapping[str, LinkC
 class DeletedLinks:
     forward: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     reverse: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
+    unrecorded: list[tuple[str, str]] = field(default_factory=list)
 
     def of(self, key: str, pk: Any) -> dict[str, Any]:
         return self.forward.get((key, safe_text(pk)), {})
@@ -255,46 +307,89 @@ def _sensitive(ctx: Ctx, key: str) -> set[str]:
         return set()
 
 
-async def _grouped(
-    ctx: Ctx, model: Any, link: LinkField, pks: list[Any], side: str
-) -> tuple[dict[str, int], dict[str, list[Any]]]:
-    counts = await ctx.adapter.count_links(model, link.field, pks, side)
-    texts = {key_text(key): count for key, count in counts.items()}
-    small = [pk for pk in pks if 0 < texts.get(key_text(pk), 0) <= MAX_LINKS]
-    total = sum(texts[key_text(pk)] for pk in small)
-    grouped: dict[str, list[Any]] = {}
-    if small:
-        for owner, target in await ctx.adapter.read_links(model, link.field, small, side, total):
-            mine, theirs = (owner, target) if side == "owner" else (target, owner)
-            grouped.setdefault(key_text(mine), []).append(theirs)
-    return texts, grouped
+@dataclass
+class _Job:
+    side: str
+    link: LinkField
+    key: str
+    pks: list[Any]
+    counts: dict[str, int]
+
+
+def _stored_count(count: int) -> int:
+    return count if count <= MAX_LINKS else 0
 
 
 async def deleted_links(ctx: Ctx, rows: Mapping[str, list[Any]]) -> DeletedLinks:
     schema = LazySchema(ctx.adapter)
     found = DeletedLinks()
     links = [link for link in ctx.adapter.link_fields() if link.removed_with_ends]
+    jobs: list[_Job] = []
     for key, pks in rows.items():
         if not pks:
             continue
         sensitive = _sensitive(ctx, key)
         for link in links:
             if link.model_key == key:
-                await _forward(ctx, schema, found, link, pks, link.field in sensitive)
+                if link.field in sensitive:
+                    jobs.append(_Job("hidden", link, key, pks, {}))
+                else:
+                    jobs.append(_Job("owner", link, key, pks, await _counts(ctx, schema, link, pks, "owner")))
             if link.target == key and link.field not in _sensitive(ctx, link.model_key):
-                await _reverse(ctx, schema, found, link, pks)
+                jobs.append(_Job("target", link, key, pks, await _counts(ctx, schema, link, pks, "target")))
+    totals: dict[tuple[str, str], int] = {}
+    for job in jobs:
+        for pk in job.pks:
+            mark = (job.key, safe_text(pk))
+            totals[mark] = totals.get(mark, 0) + _stored_count(job.counts.get(key_text(pk), 0))
+    admitted: set[tuple[str, str]] = set()
+    used = 0
+    for key, pks in rows.items():
+        for pk in pks:
+            mark = (key, safe_text(pk))
+            total = totals.get(mark, 0)
+            if used + total > MAX_RECORDED_LINKS:
+                found.unrecorded.append(mark)
+            else:
+                used += total
+                admitted.add(mark)
+    for job in jobs:
+        pks = [pk for pk in job.pks if (job.key, safe_text(pk)) in admitted]
+        if not pks:
+            continue
+        if job.side == "hidden":
+            for pk in pks:
+                found.forward.setdefault((job.key, safe_text(pk)), {})[job.link.field] = []
+        elif job.side == "owner":
+            await _forward(ctx, schema, found, job.link, pks, job.counts)
+        else:
+            await _reverse(ctx, schema, found, job.link, pks, job.counts)
     return found
 
 
+async def _counts(ctx: Ctx, schema: LazySchema, link: LinkField, pks: list[Any], side: str) -> dict[str, int]:
+    counts = await ctx.adapter.count_links(schema.model(link.model_key), link.field, pks, side)
+    return {key_text(key): count for key, count in counts.items()}
+
+
+async def _grouped(
+    ctx: Ctx, schema: LazySchema, link: LinkField, pks: list[Any], side: str, counts: dict[str, int]
+) -> dict[str, list[Any]]:
+    small = [pk for pk in pks if 0 < counts.get(key_text(pk), 0) <= MAX_LINKS]
+    total = sum(counts[key_text(pk)] for pk in small)
+    grouped: dict[str, list[Any]] = {}
+    if small:
+        model = schema.model(link.model_key)
+        for owner, target in await ctx.adapter.read_links(model, link.field, small, side, total):
+            mine, theirs = (owner, target) if side == "owner" else (target, owner)
+            grouped.setdefault(key_text(mine), []).append(theirs)
+    return grouped
+
+
 async def _forward(
-    ctx: Ctx, schema: LazySchema, found: DeletedLinks, link: LinkField, pks: list[Any], hidden: bool
+    ctx: Ctx, schema: LazySchema, found: DeletedLinks, link: LinkField, pks: list[Any], counts: dict[str, int]
 ) -> None:
-    model = schema.model(link.model_key)
-    if hidden:
-        for pk in pks:
-            found.forward.setdefault((link.model_key, safe_text(pk)), {})[link.field] = []
-        return
-    counts, grouped = await _grouped(ctx, model, link, pks, "owner")
+    grouped = await _grouped(ctx, schema, link, pks, "owner", counts)
     names = await names_of(ctx, schema, link.target, [key for keys in grouped.values() for key in keys])
     for pk in pks:
         count = counts.get(key_text(pk), 0)
@@ -305,9 +400,10 @@ async def _forward(
         found.forward.setdefault((link.model_key, safe_text(pk)), {})[link.field] = value
 
 
-async def _reverse(ctx: Ctx, schema: LazySchema, found: DeletedLinks, link: LinkField, pks: list[Any]) -> None:
-    model = schema.model(link.model_key)
-    counts, grouped = await _grouped(ctx, model, link, pks, "target")
+async def _reverse(
+    ctx: Ctx, schema: LazySchema, found: DeletedLinks, link: LinkField, pks: list[Any], counts: dict[str, int]
+) -> None:
+    grouped = await _grouped(ctx, schema, link, pks, "target", counts)
     names = await names_of(ctx, schema, link.model_key, [key for keys in grouped.values() for key in keys])
     for pk in pks:
         count = counts.get(key_text(pk), 0)

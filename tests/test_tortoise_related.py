@@ -706,3 +706,27 @@ async def test_link_methods_accept_only_declared_many_to_many_fields(db, adapter
         await adapter.read_links(Tag, name, [1], "owner", 10)
     with pytest.raises(ValueError):
         await adapter.add_links(Tag, name, 1, [1])
+
+
+async def test_link_writes_are_split_into_statements_of_at_most_400_pairs(db, adapter, monkeypatch):
+    author = await Author.create(name="A")
+    book = await Book.create(title="T", isbn="1", price=1, status="draft", author=author)
+    await Tag.bulk_create([Tag(name=f"t{number}") for number in range(500)])
+    keys = [tag.id for tag in await Tag.all()]
+    connection = Book._meta.db
+    statements = []
+    execute = connection.execute_query
+
+    async def recorded(query, values=None):
+        statements.append((query, len(values or [])))
+        return await execute(query, values)
+
+    monkeypatch.setattr(connection, "execute_query", recorded)
+    assert await adapter.add_links(Book, "tags", book.id, keys) == 500
+    inserts = [count for query, count in statements if query.lstrip().upper().startswith("INSERT")]
+    assert len(inserts) == 2 and max(inserts) <= 800
+    statements.clear()
+    assert await adapter.remove_links(Book, "tags", book.id, keys) == 500
+    deletes = [count for query, count in statements if query.lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 2 and max(deletes) <= 401
+    assert await book.tags.all() == []

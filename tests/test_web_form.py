@@ -1598,7 +1598,7 @@ async def test_the_form_link_budget_makes_later_link_fields_read_only(make_kinds
     import devadmin.web.links
     from tests.app.kinds import Shelf
 
-    monkeypatch.setattr(devadmin.web.links, "LINK_BUDGET", 1)
+    monkeypatch.setattr(devadmin.web.links, "FORM_FIELDS", 18)
     client = make_kinds_logged_in()
     shelf = await Shelf.create(name="s")
     await shelf.gadgets.add(await Gadget.create(code="g"))
@@ -1621,3 +1621,109 @@ async def test_the_add_form_with_a_service_save_model_links_the_returned_object(
     book = await Book.get(isbn="served")
     assert await _tag_names(book) == ["classic"]
     assert set((await _history(adapter, "models.Book", book.id))[0].changes[0].changes) >= {"title", "tags"}
+
+
+def _rooms(page) -> dict[str, int]:
+    return {
+        name: int(room)
+        for name, room in re.findall(r'data-name="([^"]+)" data-list="[^"]+" data-room="(\d+)"', page.text)
+    }
+
+
+def _entries(data) -> int:
+    return sum(len(value) if isinstance(value, list) else 1 for value in data.values()) + 1
+
+
+async def _fill_to_the_limit(client, path, keys_by_field):
+    page = await client.get(path)
+    rooms = _rooms(page)
+    data = rendered_form(page)
+    for name, keys in keys_by_field.items():
+        data[name] = [*data[name], *keys[: rooms[name]]]
+    return page, rooms, data
+
+
+async def test_two_link_fields_filled_to_their_room_fit_the_form_parser(make_kinds_logged_in):
+    from devadmin.core.links import FORM_FIELDS
+    from tests.app.kinds import Shelf
+
+    client = make_kinds_logged_in()
+    shelf = await Shelf.create(name="s")
+    await Gadget.bulk_create([Gadget(code=f"g{number}") for number in range(600)])
+    await CharKey.bulk_create([CharKey(code=f"k{number}") for number in range(600)])
+    gadgets = [str(row.id) for row in await Gadget.all()]
+    keys = [row.code for row in await CharKey.all()]
+    path = f"/dev-admin/m/kinds.Shelf/{shelf.id}/"
+    page, rooms, data = await _fill_to_the_limit(client, path, {"gadgets": gadgets, "keys": keys})
+    assert rooms["gadgets"] > 400 and rooms["keys"] > 400
+    assert _entries(data) <= FORM_FIELDS
+    response = await post_form(client, path, data)
+    assert response.status_code == 303
+    assert len(await shelf.gadgets.all()) == rooms["gadgets"] and len(await shelf.keys.all()) == rooms["keys"]
+    second = await client.get(path)
+    assert _entries(rendered_form(second)) + sum(_rooms(second).values()) <= FORM_FIELDS
+
+
+async def test_adding_more_than_the_room_is_a_field_error_not_a_lost_form(make_kinds_logged_in):
+    from tests.app.kinds import Crate
+
+    client = make_kinds_logged_in()
+    crate = await Crate.create(name="c")
+    await CharKey.bulk_create([CharKey(code=f"k{number:04d}") for number in range(1000)])
+    keys = [row.code for row in await CharKey.all().order_by("code")]
+    path = f"/dev-admin/m/kinds.Crate/{crate.id}/"
+    page, rooms, data = await _fill_to_the_limit(
+        client, path, {"kept": keys[:400], "held": keys[400:800], "loose": keys[600:1000]}
+    )
+    assert set(rooms) == {"kept", "held", "loose"} and min(rooms.values()) > 300
+    data["kept"] = [*data["kept"], keys[999]]
+    response = await post_form(client, path, data)
+    assert response.status_code == 400 and "The form could not be read." not in response.text
+    assert f"At most {rooms['kept']} links can be added to this field in one save." in response.text
+    assert await crate.kept.all() == []
+    assert _rooms(response)["kept"] == 0
+    data["kept"] = data["kept"][:-1]
+    assert (await post_form(client, path, data)).status_code == 303
+    assert [len(await getattr(crate, name).all()) for name in ("kept", "held", "loose")] == [
+        rooms["kept"], rooms["held"], rooms["loose"]
+    ]
+
+
+async def test_a_stale_form_applies_only_what_this_user_changed(logged_in, book, adapter):
+    classic, russian, drama = await _tags("classic", "russian", "drama")
+    await book.tags.add(classic, russian)
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    await book.tags.add(drama)
+    await book.tags.remove(russian)
+    untouched = await post_form(logged_in, f"{BOOK}/{book.id}/", rendered_form(page))
+    assert untouched.status_code == 303 and await _tag_names(book) == ["classic", "drama"]
+    assert await _history(adapter, "models.Book", book.id) == []
+    data = rendered_form(page)
+    data["tags"] = [value for value in data["tags"] if value != str(classic.id)]
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert response.status_code == 303 and await _tag_names(book) == ["drama"]
+    change = _link_change((await _history(adapter, "models.Book", book.id))[0])
+    assert [item["pk"] for item in change["old"]] == [classic.id, drama.id]
+    assert [item["pk"] for item in change["new"]] == [drama.id]
+
+
+async def test_a_string_key_is_taken_exactly_before_it_is_stripped(make_kinds_logged_in):
+    from tests.app.kinds import Shelf
+
+    client = make_kinds_logged_in()
+    await CharKey.create(code="a ")
+    await CharKey.create(code="a")
+    await CharKey.create(code="b")
+    shelf = await Shelf.create(name="s")
+    path = f"/dev-admin/m/kinds.Shelf/{shelf.id}/"
+    response = await post_form(client, path, {"name": "s", "keys": ["", "a ", " b "]})
+    assert response.status_code == 303
+    assert sorted(row.code for row in await shelf.keys.all()) == ["a ", "b"]
+
+
+async def test_link_autocomplete_looks_past_rows_the_viewer_may_not_see(make_logged_in, db):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": RowRuleTagAdmin})
+    visible = await Tag.create(name="visible")
+    await Tag.bulk_create([Tag(name="secret") for _ in range(60)])
+    results = (await client.get(f"{BOOK}/autocomplete?field=tags&q=")).json()["results"]
+    assert results == [{"id": str(visible.id), "text": "visible"}]

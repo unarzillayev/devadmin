@@ -21,7 +21,7 @@ from devadmin.core.forms import (
     parse_form,
     resolve_fk_values,
 )
-from devadmin.core.links import key_text
+from devadmin.core.links import hidden_note, key_text
 from devadmin.core.listing import BadRequest, ListParams, build_query
 from devadmin.core.options import ModelAdmin
 from devadmin.core.values import parse_scalar
@@ -35,6 +35,8 @@ from devadmin.web.links import (
     check_links,
     link_sets,
     load_states,
+    shown_name,
+    shown_value,
 )
 from devadmin.web.deps import (
     client_address,
@@ -55,6 +57,8 @@ logger = logging.getLogger("devadmin")
 router = APIRouter()
 
 AUTOCOMPLETE_LIMIT = 20
+AUTOCOMPLETE_PAGE = 50
+AUTOCOMPLETE_ROUNDS = 5
 UNSUPPORTED_LIMIT = 200
 CANNOT_CREATE = "This model cannot be created from the panel."
 FIX_ERRORS = "Please correct the errors below."
@@ -115,6 +119,9 @@ class FieldView:
     search_hint: str = ""
     links: list[LinkView] = dataclass_field(default_factory=list)
     link_note: str = ""
+    shown_name: str = ""
+    shown_value: str = ""
+    room: int = 0
 
 
 @dataclass(frozen=True)
@@ -323,9 +330,13 @@ class FormPage:
         check = self.link_check
         wanted = check.wanted.get(name) if check is not None else None
         extra = check.names.get(name, {}) if check is not None else {}
-        views = _link_views(state, wanted, extra)
+        views = _link_views(state, wanted, extra, state.room)
         if field.readonly:
             views = [view for view in views if view.checked or view.hidden]
+        extras = sum(1 for view in views if not view.hidden and view.value not in state.names)
+        shown = check.shown.get(name) if check is not None else None
+        if shown is None:
+            shown = list(state.names)
         editable = not field.readonly
         autocomplete_url = url(request, "m", self.key, "autocomplete", field=name) if editable else None
         display = ", ".join(view.text for view in views) if views else NO_LINKS
@@ -350,10 +361,13 @@ class FormPage:
             search_hint=search_hint(state.target) if editable and state.target is not None else "",
             links=views,
             link_note=_link_note(state, field),
+            shown_name=shown_name(name),
+            shown_value=shown_value(shown),
+            room=max(state.room - extras, 0),
         )
 
 
-def _link_views(state: LinkState, wanted: list[str] | None, extra: dict[str, str]) -> list[LinkView]:
+def _link_views(state: LinkState, wanted: list[str] | None, extra: dict[str, str], room: int) -> list[LinkView]:
     current = [key_text(key) for key in state.current]
     chosen = set(current if wanted is None else wanted)
     views = []
@@ -365,8 +379,9 @@ def _link_views(state: LinkState, wanted: list[str] | None, extra: dict[str, str
             views.append(LinkView(text, f"{name} (#{text})", text in chosen, False))
     listed = set(current)
     for text in wanted or []:
-        if text not in listed and text in extra:
+        if text not in listed and text in extra and room > 0:
             listed.add(text)
+            room -= 1
             views.append(LinkView(text, f"{extra[text]} (#{text})", True, False))
     return views
 
@@ -379,9 +394,7 @@ def _link_note(state: LinkState, field: FormField) -> str:
     hidden = len(state.hidden)
     if not hidden or field.readonly:
         return ""
-    if hidden == 1:
-        return "1 linked row you cannot see is kept."
-    return f"{hidden} linked rows you cannot see are kept."
+    return hidden_note(hidden)
 
 
 def _with_links(fields: list[FormField], states: dict[str, LinkState]) -> list[FormField]:
@@ -706,15 +719,27 @@ async def autocomplete(request: Request, key: str) -> Response:
         return JSONResponse({"results": []})
     query = Query(filters=built.filters, search=built.search, ordering=built.ordering, joins=[])
     try:
-        rows = await ctx.adapter.query(target.info.model, query, 0, AUTOCOMPLETE_LIMIT)
+        if field.type is FieldType.M2M:
+            rows = await _visible_rows(request, target, query)
+        else:
+            rows = await ctx.adapter.query(target.info.model, query, 0, AUTOCOMPLETE_LIMIT)
     except RejectedValue:
         return JSONResponse({"results": []})
-    if field.type is FieldType.M2M:
-        rows = [row for row in rows if target.options.has_view_permission(request, row)]
     results = [
         {"id": str(ctx.adapter.to_dict(row).get(stored.column)), "text": ctx.adapter.repr_of(row)} for row in rows
     ]
     return JSONResponse({"results": results})
+
+
+async def _visible_rows(request: Request, target: BoundAdmin, query: Query) -> list[Any]:
+    adapter = ctx_of(request).adapter
+    found: list[Any] = []
+    for round_number in range(AUTOCOMPLETE_ROUNDS):
+        rows = await adapter.query(target.info.model, query, round_number * AUTOCOMPLETE_PAGE, AUTOCOMPLETE_PAGE)
+        found += [row for row in rows if target.options.has_view_permission(request, row)]
+        if len(found) >= AUTOCOMPLETE_LIMIT or len(rows) < AUTOCOMPLETE_PAGE:
+            break
+    return found[:AUTOCOMPLETE_LIMIT]
 
 
 ObjectView = Callable[[Request, str, str], Awaitable[Response]]

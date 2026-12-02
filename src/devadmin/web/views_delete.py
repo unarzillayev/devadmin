@@ -313,7 +313,11 @@ class _Deletion:
 
     def action(self, befores: list[_Before], summary: str = "") -> Any:
         ctx = self.ctx
-        meta = {"selected": {"model": self.admin.info.key, "pks": [safe_text(before.pk) for before in befores]}}
+        meta: dict[str, Any] = {
+            "selected": {"model": self.admin.info.key, "pks": [safe_text(before.pk) for before in befores]}
+        }
+        if self.captured.unrecorded:
+            meta["links_unrecorded"] = [[key, pk] for key, pk in self.captured.unrecorded]
         return ctx.history.action(
             actor=ctx.actor,
             summary=summary,

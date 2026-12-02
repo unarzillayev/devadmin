@@ -8,12 +8,27 @@ from devadmin.core.paths import Schema
 from devadmin.core.values import parse_scalar
 
 MAX_LINKS = 500
-LINK_BUDGET = 800
+FORM_FIELDS = 1000
+FORM_MARGIN = 10
+LINK_INPUTS = 3
 MAX_KEY_TEXT = 1000
+MAX_RECORDED_LINKS = 20_000
 SHOWN_BAD_KEYS = 5
 TOO_MANY = f"More than {MAX_LINKS} links: too many to edit here."
 NO_ROOM = "Too many links in this form to edit them all here; save the other link fields first."
 OVER_LIMIT = f"At most {MAX_LINKS} links can be set here."
+
+
+def room_message(room: int) -> str:
+    if room == 0:
+        return "No more links can be added to this field in this form; save the form first."
+    return f"At most {room} link{'' if room == 1 else 's'} can be added to this field in one save."
+
+
+def hidden_note(count: int) -> str:
+    if count == 1:
+        return "1 linked row you cannot see is kept."
+    return f"{count} linked rows you cannot see are kept."
 
 
 def target_key(schema: Schema, info: FieldInfo) -> FieldInfo | None:
@@ -37,36 +52,56 @@ def key_text(value: Any) -> str:
 @dataclass
 class Submitted:
     present: bool
-    keys: list[Any] = field(default_factory=list)
+    entries: list[list[Any]] = field(default_factory=list)
     bad: list[str] = field(default_factory=list)
+
+
+def _candidates(value: str, key: FieldInfo) -> list[Any]:
+    found: dict[str, Any] = {}
+    if len(value) > MAX_KEY_TEXT:
+        return []
+    for text in dict.fromkeys((value, value.strip())):
+        if text == "":
+            continue
+        try:
+            parsed = parse_scalar(key, text)
+        except ValueError:
+            continue
+        found.setdefault(key_text(parsed), parsed)
+    return list(found.values())
 
 
 def read_submitted(values: list[Any], key: FieldInfo, known: Mapping[str, Any]) -> Submitted:
     if not values:
         return Submitted(False)
     result = Submitted(True)
-    seen: set[str] = set()
     for value in values:
         if not isinstance(value, str):
             result.bad.append("?")
             continue
         if value in known:
-            parsed = known[value]
-        elif value.strip() == "":
+            result.entries.append([known[value]])
             continue
+        if value.strip() == "":
+            continue
+        candidates = _candidates(value, key)
+        if candidates:
+            result.entries.append(candidates)
         else:
-            try:
-                if len(value) > MAX_KEY_TEXT:
-                    raise ValueError(value)
-                parsed = parse_scalar(key, value.strip())
-            except ValueError:
-                result.bad.append(value[:50])
-                continue
-        text = key_text(parsed)
-        if text not in seen:
-            seen.add(text)
-            result.keys.append(parsed)
+            result.bad.append(value[:50])
     return result
+
+
+def resolve(entries: list[list[Any]], accepted: Callable[[str], bool]) -> tuple[list[Any], list[Any]]:
+    keys: dict[str, Any] = {}
+    missing: dict[str, Any] = {}
+    for candidates in entries:
+        chosen = next((candidate for candidate in candidates if accepted(key_text(candidate))), None)
+        if chosen is None:
+            missing.setdefault(key_text(candidates[0]), candidates[0])
+        else:
+            keys.setdefault(key_text(chosen), chosen)
+    return list(keys.values()), list(missing.values())
 
 
 def choice_message(texts: list[str]) -> str:
@@ -90,12 +125,23 @@ class Plan:
     final: list[Any]
 
 
-def plan_links(current: list[Any], visible: set[str], wanted: list[Any], allowed: Callable[[Any], bool]) -> Plan:
+def plan_links(
+    current: list[Any],
+    visible: set[str],
+    wanted: list[Any],
+    allowed: Callable[[Any], bool],
+    shown: set[str] | None = None,
+) -> Plan:
+    seen = visible if shown is None else shown
     linked = {key_text(key) for key in current}
     hidden = [key for key in current if key_text(key) not in visible]
     wanted_texts = {key_text(key) for key in wanted}
-    add = [key for key in wanted if key_text(key) not in linked and allowed(key)]
-    remove = [key for key in current if key_text(key) in visible and key_text(key) not in wanted_texts]
+    add = [key for key in wanted if key_text(key) not in linked and key_text(key) not in seen and allowed(key)]
+    remove = [
+        key
+        for key in current
+        if key_text(key) in visible and key_text(key) in seen and key_text(key) not in wanted_texts
+    ]
     removed = {key_text(key) for key in remove}
     final = [key for key in current if key_text(key) not in removed] + add
     if hidden:
