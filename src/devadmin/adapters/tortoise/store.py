@@ -115,6 +115,7 @@ async def _entries(
             summary=action.summary,
             source=action.source,
             changes=changes[action.id],
+            meta=action.meta if isinstance(action.meta, dict) else {},
         )
         for action in actions
     ]

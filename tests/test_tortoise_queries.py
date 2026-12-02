@@ -940,6 +940,7 @@ async def test_a_filter_value_rejected_by_a_host_validator_is_a_value_error(db, 
     for run in (
         lambda q: adapter.query(Book, q, 0, 10),
         lambda q: adapter.count(Book, q),
+        lambda q: adapter.query_keys(Book, q, 10),
     ):
         for q in (_query(filters=[flt]), _query(search=[[Filter("title", "icontains", "a"), flt]])):
             with pytest.raises(RejectedValue) as caught:
@@ -1053,3 +1054,28 @@ async def test_other_arithmetic_errors_during_save_are_not_rejected_values(kinds
     monkeypatch.setattr(Wide, "save", failing_save)
     with pytest.raises(ZeroDivisionError):
         await adapter.create(Wide, {"whole": Decimal("1")})
+
+
+async def test_query_keys_returns_only_the_ordered_keys(db, adapter, books, count_queries):
+    ordering = [Order("author__name", False), Order("id", True)]
+    q = _query(filters=[Filter("status", "eq", Status.published)], ordering=ordering, joins=["author"])
+    with count_queries() as counter:
+        keys = await adapter.query_keys(Book, q, 10)
+    assert counter.count == 1
+    assert keys == [book.id for book in await adapter.query(Book, q, 0, 10)]
+    assert all(type(key) is int for key in keys) and len(keys) == 3
+    assert await adapter.query_keys(Book, q, 2) == keys[:2]
+
+
+async def test_query_keys_through_a_to_many_search_are_unique(db, adapter, books):
+    q = _query(search=[[Filter("tags__name", "icontains", "s")]], ordering=[Order("id", False)])
+    keys = await adapter.query_keys(Book, q, 10)
+    assert keys == sorted(set(keys)) and len(keys) == 2
+
+
+async def test_query_keys_of_uuid_and_one_to_one_keys(kinds_db, adapter):
+    gadget = await Gadget.create(code="k-1")
+    await Profile.create(gadget=gadget, note="n")
+    assert await adapter.query_keys(Gadget, _query(), 5) == [gadget.id]
+    [profile] = await adapter.query(Profile, _query(), 0, 5)
+    assert await adapter.query_keys(Profile, _query(), 5) == [adapter.pk_of(profile)]

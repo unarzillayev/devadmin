@@ -178,7 +178,7 @@ passes the values in.
 | `secure_cookies` | `bool` | `True` | Marks the panel's cookies `Secure`. |
 | `exact_count_threshold` | `int` | `100_000` | Above this estimated row count an unfiltered list shows "about N rows" and previous/next links instead of page numbers. Estimates come from PostgreSQL only. |
 | `max_cascade_rows` | `int` | `1000` | Largest number of related rows a delete may affect. |
-| `max_export_rows` | `int` | `100_000` | Largest number of rows a CSV export may hold; a larger export is refused. See [Exporting a list](#exporting-a-list). |
+| `max_export_rows` | `int` | `100_000` | Largest number of rows a CSV export may hold, at most `1_000_000`; a larger export is refused. See [Exporting a list](#exporting-a-list). |
 | `startup` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line before it works, to start your ORM. The web panel ignores it. |
 | `shutdown` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line afterwards. The web panel ignores it. |
 
@@ -451,43 +451,60 @@ rows the list shows across all of its pages. The address is
 `<mount>/m/<model key>/export.csv?<the list's parameters>`.
 
 - The rows are those of the list the button was pressed on: the same search, filters and ordering, and
-  the same `get_queryset_filters` row scope. The page number is ignored.
+  the same `get_queryset_filters` row scope. The page number `p` is ignored, whatever its value.
 - There is one column per `list_display` entry, in order, and the header row holds the column labels
-  of the list page. Method columns are computed for each row, as on the list; a method that raises
-  gives `(error)` and is logged.
+  of the list page. Method columns are computed for each row, as on the list: a method column is
+  called once per exported row, so an async method that queries the database runs one query per row.
+  A method that raises gives `(error)` and is logged.
 - The values are the list's values as plain text, without the list's cut at 80 characters: `true` or
   `false` for booleans, an empty cell for an empty value, the label for an enum, the target row's name
   for a foreign key, ISO 8601 with the offset for a date-time (converted to `timezone`, or to UTC when
   the value cannot be expressed in that zone; a stored date-time without a time zone is written as it
   is), and the stored digits for a decimal.
-- A cell whose text starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so
-  that a spreadsheet does not run it as a formula. A cell that holds a number (an integer, decimal or
-  float value written as plain digits, such as `-5.00`) is left as it is, so negative numbers stay
+- A cell gets a leading `'`, so that a spreadsheet does not run it as a formula, when its text starts
+  with a tab or a carriage return, or when its first character after any leading whitespace (spaces,
+  tabs, line breaks, no-break and other Unicode spaces) is `=`, `+`, `-` or `@`, including their
+  full-width and other compatibility forms such as `＝`. A cell that holds a number (an integer, decimal
+  or float value written as plain digits, such as `-5.00`) is left as it is, so negative numbers stay
   numbers. The header row follows the same rule.
 - The file is UTF-8 with a byte order mark, so that Excel reads Cyrillic and other non-Latin text
   correctly, and its lines end with `\r\n`. It is named `<plural label>-<YYYYMMDD-HHMMSS>.csv`, with
   the time in `timezone`. Only ASCII letters and digits of the label are kept; a label without any
   falls back to the model's class name.
-- Rows are read from the database in batches of 1000 and streamed to the browser, so a large export is
-  never held in memory.
-- An export of more than `max_export_rows` rows (100 000 by default) is refused, never cut: the panel
-  returns to the list with a message that names the limit and asks to narrow the search or the
-  filters. To check, the panel asks the database for the row after the limit, which does not count an
-  unfiltered table in full, and counts the rows only when there are no more than the limit.
+- The export first reads the primary keys of the matching rows, in the list's order, in one query that
+  selects only the key column. It then loads the rows in batches of 1000 by key, through the same row
+  scope, puts each batch in the order of the keys and streams it to the browser, so the rows are never
+  all held in memory. The file is a snapshot of those keys: a row created after the keys were read is
+  not in it, a row deleted meanwhile is left out, a row changed meanwhile is written with its new
+  values in its original place, and no row is ever written twice.
+- An export of more than `max_export_rows` keys (100 000 by default, at most 1 000 000) is refused,
+  never cut: the panel returns to the list with a message that names the limit and asks to narrow the
+  search or the filters. The key query reads at most `max_export_rows + 1` keys, and the table is never
+  counted.
 - The export opens on the same rule as the list: a signed-in panel user with view permission on the
-  model. A model the user may not view answers 404. Sensitive fields cannot be named in
-  `list_display`, so their values never appear in an export. `export = False` on the `ModelAdmin`
-  hides the button and answers the address with 404.
+  model, from an allowed address. A model the user may not view, or one in `exclude_models`, answers
+  404. `export = False` on the `ModelAdmin` hides the button and answers the address with 404.
+- A request whose `Sec-Fetch-Site` header is present and is neither `same-origin` nor `none` is
+  refused with 403 and nothing is recorded, so a page on another site or a sibling subdomain cannot
+  start an export with the user's cookie. A request without the header (an older browser, a script)
+  is not refused for that reason.
+- Sensitive fields cannot be named as columns, so their values are never read for an export. Method
+  columns and the names of related rows are your own code (`__str__`, the methods of the admin class)
+  and are exported exactly as the list shows them; whatever they return ends up in the file.
 - Every export is recorded in history when it starts, before the first byte is sent, as an action of
-  kind `export` with no object changes. Recent actions shows who made it, when, the model, the number
-  of rows and the search, filter and ordering parameters, for example
-  `Exported 3 rows of Orders (q=A-1&status=paid)`; `meta` holds `model`, `rows` and the URL-encoded
-  `query`. The number is the count at the start, and the file holds at most that many rows. Each batch
-  is a separate query, so rows created, changed or deleted while the file streams can be skipped or
-  repeated.
+  kind `export` with no object changes and an empty summary. `meta` holds `model`, `state`
+  (`started`), `rows` (the number of keys read) and `query`, the list parameters as `[name, value]`
+  pairs exactly as given. Recent actions builds the text from `meta` for each viewer: a user who may
+  view the model reads, for example, `Export of 3 rows of Orders started (q=A-1&status=paid)`; a user
+  who may not, or for whom the model is excluded or gone, reads only `Export of models.Order started`,
+  without the row count or the parameters, the same way change lines of such a model show only its
+  key.
 - If reading fails part-way, the error is logged (logger `devadmin`) and the download is broken off
   rather than finished, so the browser reports it as failed; the error text is never written into the
-  file. The history entry stays.
+  file. A second `export` action is then recorded with `state` `failed` and `sent`, the number of rows
+  already sent, shown as `Export of Orders failed after 2000 of 3000 rows (...)`; if that record
+  cannot be written, the failure to write it is logged as well. A browser that goes away before the
+  end (a cancelled download) records nothing more and is not logged as a failure.
 
 ## History
 

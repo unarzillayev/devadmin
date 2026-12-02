@@ -23,6 +23,7 @@ PER_PAGE = 50
 SHOWN_LIMIT = 200
 CHANGE_LINES = 20
 HOME_CHANGE_LINES = 3
+QUERY_LIMIT = 500
 _PAST = {"create": "created", "update": "changed", "delete": "deleted"}
 
 
@@ -106,7 +107,12 @@ def _row_view(row: DiffRow) -> RowView:
 
 
 def _entry(
-    entry: HistoryEntry, changes: list[ChangeView], lines: list[ChangeLine], more: int, zone: tzinfo
+    entry: HistoryEntry,
+    changes: list[ChangeView],
+    lines: list[ChangeLine],
+    more: int,
+    zone: tzinfo,
+    summary: str | None = None,
 ) -> EntryView:
     date, iso = _when(entry.created_at, zone)
     return EntryView(
@@ -115,7 +121,7 @@ def _entry(
         actor=printable_line(entry.actor_repr),
         kind=printable_line(entry.kind),
         source=printable_line(entry.source),
-        summary=printable_line(entry.summary or ""),
+        summary=printable_line(entry.summary or "") if summary is None else summary,
         changes=changes,
         lines=lines,
         more=more,
@@ -238,13 +244,57 @@ def _line(request: Request, change: ChangeRecord, visible: _Visible) -> ChangeLi
     return ChangeLine(op, admin.label, text, url(request, "m", change.model_key, change.object_pk, "history"))
 
 
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _rows(count: int) -> str:
+    return "1 row" if count == 1 else f"{count} rows"
+
+
+def _query_text(value: Any) -> str:
+    if not isinstance(value, list):
+        return ""
+    pairs = []
+    for pair in value:
+        if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)):
+            return ""
+        pairs.append(f"{pair[0]}={pair[1]}")
+    text = printable_line("&".join(pairs))
+    return text if len(text) <= QUERY_LIMIT else text[: QUERY_LIMIT - 1] + "…"
+
+
+def _export_summary(meta: dict, visible: _Visible) -> str:
+    failed = meta.get("state") == "failed"
+    verb = "failed" if failed else "started"
+    model_key = meta.get("model")
+    if not isinstance(model_key, str):
+        return f"Export {verb}"
+    admin = visible(model_key)
+    if admin is None:
+        return f"Export of {printable_line(model_key)} {verb}"
+    label = printable_line(admin.label_plural)
+    rows, sent = _count(meta.get("rows")), _count(meta.get("sent"))
+    if failed:
+        text = f"Export of {label} failed" + (f" after {sent} of {_rows(rows)}" if None not in (rows, sent) else "")
+    elif rows is None:
+        text = f"Export of {label} started"
+    else:
+        text = f"Export of {_rows(rows)} of {label} started"
+    query = _query_text(meta.get("query"))
+    return f"{text} ({query})" if query else text
+
+
 def _recent_views(request: Request, entries: list[HistoryEntry], line_limit: int) -> list[Any]:
     visible = _Visible(request)
     zone = ctx_of(request).site.zone
     views = []
     for entry in entries:
         lines = [_line(request, change, visible) for change in entry.changes[:line_limit]]
-        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0), zone))
+        summary = None
+        if entry.kind == "export" and entry.source == "panel":
+            summary = _export_summary(entry.meta if isinstance(entry.meta, dict) else {}, visible)
+        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0), zone, summary))
     return views
 
 

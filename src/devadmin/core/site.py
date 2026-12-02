@@ -20,6 +20,7 @@ T = TypeVar("T")
 
 HISTORY_TABLES = frozenset({"devadmin_action", "devadmin_change"})
 _EXCEPTION_TEXT_LIMIT = 100
+MAX_EXPORT_ROWS = 1_000_000
 
 _registry: list[tuple[str, Any]] = []
 
@@ -288,6 +289,8 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
     for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows", "max_export_rows"):
         if not _is_positive_int(getattr(config, option)):
             errors.append(f"AdminConfig.{option}: must be a positive integer")
+    if _is_positive_int(config.max_export_rows) and config.max_export_rows > MAX_EXPORT_ROWS:
+        errors.append(f"AdminConfig.max_export_rows: must be at most {MAX_EXPORT_ROWS}")
     for option in ("startup", "shutdown"):
         hook = getattr(config, option)
         if hook is not None and not callable(hook):

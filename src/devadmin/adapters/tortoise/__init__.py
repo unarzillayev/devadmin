@@ -47,6 +47,9 @@ class TortoiseAdapter:
     async def query(self, model: Any, query: Query, offset: int, limit: int) -> list[Any]:
         return await queries.query(model, query, offset, limit)
 
+    async def query_keys(self, model: Any, query: Query, limit: int) -> list[Any]:
+        return await queries.query_keys(model, query, limit)
+
     async def count(self, model: Any, query: Query) -> int:
         return await queries.count(model, query)
 

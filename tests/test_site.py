@@ -541,6 +541,7 @@ def test_every_problem_is_reported_at_once(db, make_site):
     ({"max_export_rows": 0}, "AdminConfig.max_export_rows: must be a positive integer"),
     ({"max_export_rows": True}, "AdminConfig.max_export_rows: must be a positive integer"),
     ({"max_export_rows": "100"}, "AdminConfig.max_export_rows: must be a positive integer"),
+    ({"max_export_rows": 1_000_001}, "AdminConfig.max_export_rows: must be at most 1000000"),
     ({"sensitive_patterns": ("password", "")}, "AdminConfig.sensitive_patterns: must be a tuple of non-empty strings"),
 ])
 def test_config_errors(db, make_site, overrides, expected):
@@ -848,6 +849,9 @@ class FakeAdapter:
 
     def hide_from_names(self, sensitive):
         pass
+
+    async def query_keys(self, model, query, limit):
+        return []
 
 
 def _fake_site(overrides=None) -> Site:
@@ -1221,6 +1225,7 @@ def test_export_is_on_by_default_and_can_be_turned_off(db, make_site):
     assert make_site().get("models.Book").export is True
     assert make_site(overrides=_book_admin(export=False)).get("models.Book").export is False
     assert make_site(max_export_rows=1).config.max_export_rows == 1
+    assert make_site(max_export_rows=1_000_000).config.max_export_rows == 1_000_000
 
 
 @pytest.mark.parametrize("value", [0, 1, "no", None])

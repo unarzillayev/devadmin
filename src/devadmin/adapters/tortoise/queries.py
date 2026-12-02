@@ -120,6 +120,17 @@ async def query(model: type[Model], query: Query, offset: int, limit: int) -> li
         raise RejectedValue(_REJECTED_FILTER_VALUE) from None
 
 
+async def query_keys(model: type[Model], query: Query, limit: int) -> list[Any]:
+    try:
+        queryset = _filtered(model, query)
+        orderings = [_ordering(model, order) for order in query.ordering]
+        if orderings:
+            queryset = queryset.order_by(*orderings)
+        return list(await queryset.limit(limit).values_list(model._meta.pk_attr, flat=True))
+    except ValidationError:
+        raise RejectedValue(_REJECTED_FILTER_VALUE) from None
+
+
 async def count(model: type[Model], query: Query) -> int:
     try:
         return await _filtered(model, query).count()

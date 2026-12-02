@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
@@ -38,3 +38,4 @@ class HistoryEntry:
     summary: str
     source: str
     changes: list[ChangeRecord]
+    meta: dict = field(default_factory=dict)
