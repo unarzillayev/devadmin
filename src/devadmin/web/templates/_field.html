@@ -1,6 +1,23 @@
 {%- macro checks(f) %}{% if f.required %} required{% endif %}{% if f.error %} aria-describedby="{{ f.id }}-error" aria-invalid="true"{% endif %}{% endmacro -%}
 <div class="field field-{{ field.widget }}{% if field.readonly %} readonly{% endif %}{% if field.error %} has-error{% endif %}">
-{% if field.readonly %}
+{% if field.widget == "links" and field.readonly %}
+  <span class="label">{{ field.label }}</span>
+  <div class="value">{% if field.links %}<ul class="link-list">{% for item in field.links %}<li>{{ item.text }}</li>{% endfor %}</ul>{% else %}{{ field.display }}{% endif %}
+  {% if field.link_note %}<p class="hint link-note">{{ field.link_note }}</p>{% endif %}</div>
+{% elif field.widget == "links" %}
+  <label for="{{ field.id }}">{{ field.label }}</label>
+  <div class="control links">
+    <input type="hidden" name="{{ field.name }}" value="">
+    <ul class="link-list" id="{{ field.id }}-links" data-links-list>{% for item in field.links %}
+      <li>{% if item.hidden %}<span class="link-hidden">{{ item.text }}</span> <span class="hint">(a row you cannot see; kept)</span>{% else %}<label class="check"><input type="checkbox" name="{{ field.name }}" value="{{ item.value }}"{% if item.checked %} checked{% endif %}> {{ item.text }}</label>{% endif %}</li>{% endfor %}
+    </ul>
+    <div class="autocomplete links-add" data-autocomplete-many data-url="{{ field.autocomplete_url }}" data-name="{{ field.name }}" data-list="{{ field.id }}-links"{% if field.search_hint %} data-searches="{{ field.search_hint }}"{% endif %}>
+      <input type="text" id="{{ field.id }}" name="{{ field.name }}" value="" autocomplete="off" spellcheck="false" placeholder="{% if field.search_hint %}Add: search by {{ field.search_hint }}{% else %}Add by key{% endif %}"{% if field.error %} aria-describedby="{{ field.id }}-error" aria-invalid="true"{% endif %}>
+    </div>
+    <span class="hint">Uncheck a row to remove its link. Without JavaScript, type the key of a row to add it.</span>
+    {% if field.link_note %}<span class="hint link-note">{{ field.link_note }}</span>{% endif %}
+  </div>
+{% elif field.readonly %}
   <span class="label">{{ field.label }}</span>
   <div class="value">{% if field.link %}<a href="{{ field.link }}">{{ field.display }}</a>{% elif field.widget in ("textarea", "json") %}<pre class="text">
 {{ field.display }}</pre>{% else %}{{ field.display }}{% endif %}</div>

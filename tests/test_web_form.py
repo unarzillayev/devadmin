@@ -96,9 +96,9 @@ class _FormReader(HTMLParser):
             kind = values.get("type", "text")
             if kind == "checkbox":
                 if "checked" in values:
-                    self.fields[name] = values.get("value") or "on"
+                    self._put(name, values.get("value") or "on")
             elif kind not in ("submit", "button"):
-                self.fields[name] = values.get("value") or ""
+                self._put(name, values.get("value") or "")
         elif tag == "textarea" and name:
             self.textarea = name
             self.fields[name] = ""
@@ -111,6 +111,14 @@ class _FormReader(HTMLParser):
                 self.fields.setdefault(self.select, value)
             if "selected" in values:
                 self.fields[self.select] = value
+
+    def _put(self, name, value):
+        if name not in self.fields:
+            self.fields[name] = value
+        elif isinstance(self.fields[name], list):
+            self.fields[name].append(value)
+        else:
+            self.fields[name] = [self.fields[name], value]
 
     def handle_endtag(self, tag):
         if tag == "form":
@@ -598,7 +606,7 @@ async def test_permissions_that_depend_on_the_object(make_logged_in, author, ada
 
 
 class GuardedBookAdmin(BookAdmin):
-    readonly_fields = ["isbn"]
+    readonly_fields = ["isbn", "tags"]
 
 
 class NoBioAuthorAdmin(ModelAdmin):
@@ -781,8 +789,8 @@ async def test_autocomplete_needs_view_permission_on_the_target(make_logged_in, 
 
 async def test_autocomplete_refuses_fields_outside_the_form(make_logged_in, logged_in):
     assert (await logged_in.get(f"{BOOK}/autocomplete?q=x")).status_code == 404
-    assert (await logged_in.get(f"{BOOK}/autocomplete?field=tags&q=")).status_code == 404
     assert (await logged_in.get(f"{BOOK}/autocomplete?field=nope&q=")).status_code == 404
+    assert (await logged_in.get(f"{BOOK}/autocomplete?field=title&q=")).status_code == 404
     excluded = make_logged_in(overrides={"models.Book": NoPublisherBookAdmin})
     assert (await excluded.get(f"{BOOK}/autocomplete?field=publisher&q=")).status_code == 404
     sensitive = make_logged_in(overrides={}, sensitive_patterns=("password", "secret", "token", "hash", "publisher"))
@@ -831,7 +839,9 @@ async def test_controls_follow_the_form_engine_rules(logged_in, book, superuser)
     assert f'name="author" value="{book.author_id}"' in text and "Leo Tolstoy" in text
     assert 'data-nullable="true"' in text
     assert '<label for="field-title">Title</label>' in text
-    assert "Not shown" in text and ">History<" in text and ">Delete<" in text
+    assert ">History<" in text and ">Delete<" in text
+    assert '<input type="hidden" name="tags" value="">' in text
+    assert 'data-url="/dev-admin/m/models.Book/autocomplete?field=tags"' in text
     account = (await logged_in.get(f"/dev-admin/m/models.Account/{superuser.id}/")).text
     assert '<input type="checkbox" id="field-is_active" name="is_active" checked>' in account
     assert '<input type="checkbox" id="field-is_superuser" name="is_superuser" checked>' in account
@@ -1247,3 +1257,367 @@ async def test_a_date_time_the_zone_cannot_hold_is_edited_in_utc(make_kinds_logg
     response = await post_form(client, f"{GADGET}/{gadget.id}/", {**form, "happened_at": typed})
     assert response.status_code == 303
     assert (await Gadget.get(id=gadget.id)).happened_at == expected
+
+
+# Many-to-many fields
+
+
+from devadmin.adapters.base import Filter  # noqa: E402
+from tests.app.models import Tag  # noqa: E402
+
+
+async def _tag_names(book) -> list[str]:
+    return sorted(tag.name for tag in await (await Book.get(id=book.id)).tags.all())
+
+
+async def _tags(*names):
+    return [await Tag.create(name=name) for name in names]
+
+
+def _link_change(entry, name="tags"):
+    return entry.changes[0].changes[name]
+
+
+async def test_links_are_added_and_removed_in_one_save_with_one_history_entry(logged_in, book, adapter):
+    classic, russian, drama = await _tags("classic", "russian", "drama")
+    await book.tags.add(classic, russian)
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    assert re.search(rf'<input type="checkbox" name="tags" value="{classic.id}" checked> classic \(#{classic.id}\)', page.text)
+    response = await post_form(
+        logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New", "tags": ["", str(russian.id), str(drama.id)]}
+    )
+    assert response.status_code == 303
+    assert await _tag_names(book) == ["drama", "russian"]
+    entries = await _history(adapter, "models.Book", book.id)
+    assert len(entries) == 1 and entries[0].kind == "update"
+    assert entries[0].changes[0].changes["title"] == {"old": "Old", "new": "New"}
+    assert _link_change(entries[0]) == {
+        "old": [{"pk": classic.id, "repr": "classic"}, {"pk": russian.id, "repr": "russian"}],
+        "new": [{"pk": russian.id, "repr": "russian"}, {"pk": drama.id, "repr": "drama"}],
+    }
+    assert entries[0].changes[0].field_labels["tags"] == {"label": "Tags", "type": "m2m"}
+
+
+async def test_only_adding_or_only_removing_links_is_a_change_of_its_own(logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    added = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id)]})
+    assert added.status_code == 303 and await _tag_names(book) == ["classic"]
+    removed = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
+    assert removed.status_code == 303 and await _tag_names(book) == []
+    entries = await _history(adapter, "models.Book", book.id)
+    assert [_link_change(entry) for entry in entries] == [
+        {"old": [{"pk": classic.id, "repr": "classic"}], "new": []},
+        {"old": [], "new": [{"pk": classic.id, "repr": "classic"}]},
+    ]
+    assert [set(entry.changes[0].changes) for entry in entries] == [{"tags"}, {"tags"}]
+
+
+async def test_the_add_form_writes_links_after_creating_the_object(logged_in, author, adapter):
+    classic, russian = await _tags("classic", "russian")
+    data = {
+        "title": "Fresh", "isbn": "fresh", "price": "1", "status": "draft", "author": str(author.id),
+        "tags": ["", str(classic.id), str(russian.id)],
+    }
+    response = await post_form(logged_in, f"{BOOK}/add", data)
+    assert response.status_code == 303
+    book = await Book.get(isbn="fresh")
+    assert await _tag_names(book) == ["classic", "russian"]
+    entry = (await _history(adapter, "models.Book", book.id))[0]
+    assert entry.kind == "create"
+    assert _link_change(entry) == {
+        "old": [], "new": [{"pk": classic.id, "repr": "classic"}, {"pk": russian.id, "repr": "russian"}]
+    }
+    page = await logged_in.get(f"{BOOK}/add")
+    assert '<input type="hidden" name="tags" value="">' in page.text
+    assert 'name="tags" value="" autocomplete="off"' in page.text
+
+
+async def test_an_untouched_form_with_reordered_or_repeated_links_writes_nothing(logged_in, book, adapter, statements):
+    classic, russian = await _tags("classic", "russian")
+    await book.tags.add(classic, russian)
+    statements.clear()
+    data = {**form_of(book), "tags": [str(russian.id), "", str(classic.id), str(russian.id), " "]}
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert response.status_code == 303
+    assert not [sql for sql in statements if _WRITES.match(sql)]
+    assert 'Book "Old" was not changed.' in unescape((await logged_in.get(_location(response))).text)
+    assert await _history(adapter, "models.Book", book.id) == []
+    assert await _tag_names(book) == ["classic", "russian"]
+
+
+async def test_a_form_without_the_link_field_leaves_the_links_alone(logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    await book.tags.add(classic)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Other"})
+    assert response.status_code == 303 and await _tag_names(book) == ["classic"]
+    assert set((await _history(adapter, "models.Book", book.id))[0].changes[0].changes) == {"title"}
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", "99999999999999999999999", "\x00"])
+async def test_a_key_of_the_wrong_type_is_refused_with_nothing_written(logged_in, book, adapter, value):
+    (classic,) = await _tags("classic")
+    response = await post_form(
+        logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Changed", "tags": ["", str(classic.id), value]}
+    )
+    assert response.status_code == 400 and "Not a valid choice" in response.text
+    assert (await Book.get(id=book.id)).title == "Old" and await _tag_names(book) == []
+    assert await _history(adapter, "models.Book", book.id) == []
+
+
+async def test_a_missing_target_is_refused_and_valid_choices_stay_checked(logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id), "999"]})
+    assert response.status_code == 400
+    assert "Not a valid choice: #999." in response.text
+    assert re.search(rf'value="{classic.id}" checked> classic', response.text)
+    assert await _tag_names(book) == [] and await _history(adapter, "models.Book", book.id) == []
+
+
+class ScopedTagAdmin(ModelAdmin):
+    def get_queryset_filters(self, request):
+        return [Filter("name", "istartswith", "v")]
+
+
+class HiddenTagAdmin(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+async def test_a_target_outside_the_row_scope_cannot_be_added(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": ScopedTagAdmin})
+    visible, secret = await _tags("visible", "secret")
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(secret.id)]})
+    assert response.status_code == 400 and f"#{secret.id}" in response.text and "secret" not in response.text
+    assert await _tag_names(book) == []
+    results = (await client.get(f"{BOOK}/autocomplete?field=tags&q=")).json()["results"]
+    assert results == [{"id": str(visible.id), "text": "visible"}]
+    ok = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(visible.id)]})
+    assert ok.status_code == 303 and await _tag_names(book) == ["visible"]
+
+
+async def test_a_link_to_a_hidden_row_is_shown_by_key_kept_and_cannot_be_removed(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": ScopedTagAdmin})
+    visible, secret = await _tags("visible", "secret")
+    await book.tags.add(visible, secret)
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert f"#{secret.id}" in page.text and "secret" not in page.text
+    assert f'value="{secret.id}"' not in page.text
+    assert "1 linked row you cannot see is kept." in page.text
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
+    assert response.status_code == 303 and await _tag_names(book) == ["secret"]
+    change = _link_change((await _history(adapter, "models.Book", book.id))[0])
+    assert [item["pk"] for item in change["old"]] == [visible.id, secret.id]
+    assert [item["pk"] for item in change["new"]] == [secret.id]
+    again = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(secret.id)]})
+    assert again.status_code == 303 and await _tag_names(book) == ["secret"]
+    assert len(await _history(adapter, "models.Book", book.id)) == 1
+
+
+async def test_links_to_a_model_the_viewer_cannot_see_are_read_only_keys(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": HiddenTagAdmin})
+    (secret,) = await _tags("secret")
+    await book.tags.add(secret)
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert f"#{secret.id}" in page.text and "secret" not in page.text
+    assert 'name="tags"' not in page.text
+    assert (await client.get(f"{BOOK}/autocomplete?field=tags&q=")).status_code == 403
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
+    assert response.status_code == 303 and await _tag_names(book) == ["secret"]
+
+
+async def test_more_links_than_the_bound_make_the_field_read_only(logged_in, book, adapter):
+    from devadmin.core.links import MAX_LINKS
+
+    await Tag.bulk_create([Tag(name=f"t{number}") for number in range(MAX_LINKS + 1)])
+    await adapter.add_links(Book, "tags", book.id, [tag.id for tag in await Tag.all()])
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    assert f"More than {MAX_LINKS} links: too many to edit here." in page.text
+    assert 'name="tags"' not in page.text
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
+    assert response.status_code == 303 and len(await (await Book.get(id=book.id)).tags.all()) == MAX_LINKS + 1
+
+
+async def test_adding_beyond_the_bound_is_refused(logged_in, book, adapter):
+    from devadmin.core.links import MAX_LINKS
+
+    await Tag.bulk_create([Tag(name=f"t{number}") for number in range(MAX_LINKS + 1)])
+    tags = [tag.id for tag in await Tag.all().order_by("id")]
+    await adapter.add_links(Book, "tags", book.id, tags[:MAX_LINKS])
+    response = await post_form(
+        logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", *[str(pk) for pk in tags]]}
+    )
+    assert response.status_code == 400 and f"At most {MAX_LINKS} links can be set here." in response.text
+    assert len(await (await Book.get(id=book.id)).tags.all()) == MAX_LINKS
+
+
+class ReadOnlyTagsBookAdmin(BookAdmin):
+    readonly_fields = ["tags"]
+
+
+class NoTagsBookAdmin(BookAdmin):
+    exclude = ["tags"]
+
+
+class PlacedTagsBookAdmin(BookAdmin):
+    fieldsets = [(None, {"fields": ["title", "tags"]}), ("More", {"fields": ["isbn"], "collapsed": True})]
+
+
+async def test_admin_options_place_hide_and_lock_the_link_field(make_logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    await book.tags.add(classic)
+    locked = make_logged_in(overrides={"models.Book": ReadOnlyTagsBookAdmin})
+    page = await locked.get(f"{BOOK}/{book.id}/")
+    assert "classic (#" in page.text and 'name="tags"' not in page.text
+    assert (await post_form(locked, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})).status_code == 303
+    assert await _tag_names(book) == ["classic"]
+    hidden = make_logged_in(overrides={"models.Book": NoTagsBookAdmin})
+    page = await hidden.get(f"{BOOK}/{book.id}/")
+    assert "field-tags" not in page.text and "classic" not in page.text
+    assert (await post_form(hidden, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})).status_code == 303
+    assert await _tag_names(book) == ["classic"]
+    assert (await hidden.get(f"{BOOK}/autocomplete?field=tags&q=")).status_code == 404
+    placed = make_logged_in(overrides={"models.Book": PlacedTagsBookAdmin})
+    page = await placed.get(f"{BOOK}/{book.id}/")
+    assert page.text.index('name="title"') < page.text.index('name="tags"') < page.text.index('name="isbn"')
+    response = await post_form(placed, f"{BOOK}/{book.id}/", {"title": "Old", "isbn": "1", "tags": [""]})
+    assert response.status_code == 303 and await _tag_names(book) == []
+
+
+async def test_a_read_only_model_and_a_sensitive_name_never_edit_links(make_logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    await book.tags.add(classic)
+    read_only = make_logged_in(read_only_models=["models.Book"])
+    page = await read_only.get(f"{BOOK}/{book.id}/")
+    assert "classic (#" in page.text and 'name="tags"' not in page.text
+    assert (await post_form(read_only, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})).status_code == 403
+    sensitive = make_logged_in(sensitive_patterns=("password", "secret", "token", "hash", "tags"))
+    page = await sensitive.get(f"{BOOK}/{book.id}/")
+    assert "field-tags" not in page.text and "classic" not in page.text
+    assert (await post_form(sensitive, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})).status_code == 303
+    assert (await sensitive.get(f"{BOOK}/autocomplete?field=tags&q=")).status_code == 404
+    assert await _tag_names(book) == ["classic"] and await _history(adapter, "models.Book", book.id) == []
+
+
+async def test_service_save_model_gets_no_links_and_the_panel_writes_them_after_it(make_logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    _SERVICE_CALLS.clear()
+    client = make_logged_in(overrides={"models.Book": ServiceBackedBookAdmin})
+    response = await post_form(
+        client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Served", "tags": ["", str(classic.id)]}
+    )
+    assert response.status_code == 303 and _SERVICE_CALLS == [("service", False)]
+    assert await _tag_names(book) == ["classic"]
+    entry = (await _history(adapter, "models.Book", book.id))[0]
+    assert set(entry.changes[0].changes) == {"title", "tags"}
+    only_links = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(await Book.get(id=book.id)), "tags": [""]})
+    assert only_links.status_code == 303 and _SERVICE_CALLS == [("service", False)]
+    assert await _tag_names(book) == []
+
+
+async def test_transactional_save_model_and_its_links_roll_back_together(make_logged_in, book, adapter, monkeypatch):
+    (classic,) = await _tags("classic")
+    client = make_logged_in(overrides={"models.Book": TransactionalBookAdmin})
+
+    async def refuse(*args, **kwargs):
+        raise IntegrityError("link refused")
+
+    monkeypatch.setattr(client.devadmin.config.adapter, "add_links", refuse)
+    response = await post_form(
+        client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Rolled", "tags": ["", str(classic.id)]}
+    )
+    assert response.status_code == 400 and "The database rejected this change: link refused" in response.text
+    assert (await Book.get(id=book.id)).title == "Old" and await _tag_names(book) == []
+    assert await _history(adapter, "models.Book", book.id) == []
+
+
+async def test_a_failing_save_model_writes_no_links(make_logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    client = make_logged_in(overrides={"models.Book": FailingServiceBookAdmin})
+    response = await post_form(
+        client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Nope", "tags": ["", str(classic.id)]}
+    )
+    assert response.status_code == 400 and await _tag_names(book) == []
+
+
+async def test_self_referential_links_with_custom_through_and_keys_are_editable(make_kinds_logged_in, adapter):
+    from tests.app.kinds import Peer
+
+    client = make_kinds_logged_in()
+    ann, bob = await Peer.create(name="ann"), await Peer.create(name="bob")
+    path = f"/dev-admin/m/kinds.Peer/{ann.id}/"
+    response = await post_form(client, path, {"name": "ann", "friends": ["", str(bob.id), str(ann.id)]})
+    assert response.status_code == 303
+    assert sorted(peer.name for peer in await ann.friends.all()) == ["ann", "bob"]
+    assert [peer.name for peer in await bob.friend_of.all()] == ["ann"]
+    entry = (await _history(adapter, "kinds.Peer", ann.id))[0]
+    assert _link_change(entry, "friends")["new"] == [{"pk": ann.id, "repr": "ann"}, {"pk": bob.id, "repr": "bob"}]
+    page = await client.get(f"/dev-admin/m/kinds.Peer/{bob.id}/")
+    assert "ann" not in page.text.split('name="friends"', 1)[1].split("</ul>", 1)[0]
+
+
+async def test_links_to_uuid_and_string_keys_are_editable(make_kinds_logged_in, adapter):
+    from tests.app.kinds import Shelf
+
+    client = make_kinds_logged_in()
+    gadget = await Gadget.create(code="g-1")
+    key = await CharKey.create(code="K 1")
+    shelf = await Shelf.create(name="s")
+    path = f"/dev-admin/m/kinds.Shelf/{shelf.id}/"
+    response = await post_form(
+        client, path, {"name": "s", "gadgets": ["", str(gadget.id).upper()], "keys": ["", "K 1"]}
+    )
+    assert response.status_code == 303
+    assert [row.id for row in await shelf.gadgets.all()] == [gadget.id]
+    assert [row.code for row in await shelf.keys.all()] == ["K 1"]
+    page = await client.get(path)
+    assert f'value="{gadget.id}" checked' in page.text and 'value="K 1" checked' in page.text
+    untouched = await post_form(client, path, rendered_form(page))
+    assert untouched.status_code == 303 and len(await _history(adapter, "kinds.Shelf", shelf.id)) == 1
+    results = (await client.get(f"/dev-admin/m/kinds.Shelf/autocomplete?field=keys&q=")).json()["results"]
+    assert results == [{"id": "K 1", "text": "K 1"}]
+
+
+class RowRuleTagAdmin(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return obj is None or obj.name != "secret"
+
+
+async def test_a_row_the_target_admin_refuses_to_show_is_neither_offered_nor_named(make_logged_in, book):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": RowRuleTagAdmin})
+    visible, secret = await _tags("visible", "secret")
+    await book.tags.add(secret)
+    results = (await client.get(f"{BOOK}/autocomplete?field=tags&q=")).json()["results"]
+    assert results == [{"id": str(visible.id), "text": "visible"}]
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert "secret" not in page.text and f"#{secret.id}" in page.text
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(visible.id)]})
+    assert response.status_code == 303 and await _tag_names(book) == ["secret", "visible"]
+
+
+async def test_the_form_link_budget_makes_later_link_fields_read_only(make_kinds_logged_in, monkeypatch):
+    import devadmin.web.links
+    from tests.app.kinds import Shelf
+
+    monkeypatch.setattr(devadmin.web.links, "LINK_BUDGET", 1)
+    client = make_kinds_logged_in()
+    shelf = await Shelf.create(name="s")
+    await shelf.gadgets.add(await Gadget.create(code="g"))
+    await shelf.keys.add(await CharKey.create(code="k"))
+    page = await client.get(f"/dev-admin/m/kinds.Shelf/{shelf.id}/")
+    assert 'name="gadgets"' in page.text and 'name="keys"' not in page.text
+    assert "Too many links in this form to edit them all here; save the other link fields first." in page.text
+
+
+async def test_the_add_form_with_a_service_save_model_links_the_returned_object(make_logged_in, author, adapter):
+    (classic,) = await _tags("classic")
+    _SERVICE_CALLS.clear()
+    client = make_logged_in(overrides={"models.Book": ServiceBackedBookAdmin})
+    data = {
+        "title": "Served", "isbn": "served", "price": "1", "status": "draft", "author": str(author.id),
+        "tags": ["", str(classic.id)],
+    }
+    response = await post_form(client, f"{BOOK}/add", data)
+    assert response.status_code == 303 and _SERVICE_CALLS == [("service", True)]
+    book = await Book.get(isbn="served")
+    assert await _tag_names(book) == ["classic"]
+    assert set((await _history(adapter, "models.Book", book.id))[0].changes[0].changes) >= {"title", "tags"}

@@ -59,7 +59,7 @@ async def test_list_models_describes_every_model_sorted_by_key(kinds_db, adapter
     infos = adapter.list_models()
     assert [m.key for m in infos] == [
         "kinds.Badge", "kinds.BigKey", "kinds.Chain", "kinds.CharKey", "kinds.Crate", "kinds.Document", "kinds.Gadget", "kinds.Graft",
-        "kinds.Headline", "kinds.Link", "kinds.Mirror", "kinds.Node", "kinds.Pairing",
+        "kinds.Headline", "kinds.Link", "kinds.Mirror", "kinds.Node", "kinds.Pairing", "kinds.Peer",
         "kinds.Pointer", "kinds.Preset", "kinds.Profile", "kinds.Shelf", "kinds.Signed", "kinds.Slot", "kinds.SmallKey",
         "kinds.Sticker", "kinds.Wide",
         "models.Account", "models.Author", "models.Book", "models.DevadminAction", "models.DevadminChange",

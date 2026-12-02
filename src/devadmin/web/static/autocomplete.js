@@ -4,27 +4,8 @@
   var DELAY = 200;
   var counter = 0;
 
-  function enhance(wrapper) {
-    if (wrapper.getAttribute("data-enhanced") === "true") {
-      return;
-    }
-    wrapper.setAttribute("data-enhanced", "true");
+  function combobox(wrapper, visible, handlers) {
     counter += 1;
-    var visible = wrapper.querySelector("input[type=text]");
-    var current = wrapper.querySelector(".fk-current");
-    var hidden = document.createElement("input");
-    hidden.type = "hidden";
-    hidden.name = visible.name;
-    hidden.value = visible.value;
-    visible.removeAttribute("name");
-    wrapper.appendChild(hidden);
-    if (current) {
-      current.hidden = true;
-    }
-
-    var chosenText = wrapper.getAttribute("data-repr") || hidden.value;
-    visible.value = chosenText;
-
     var listId = "autocomplete-list-" + counter;
     var list = document.createElement("ul");
     list.id = listId;
@@ -37,18 +18,6 @@
     visible.setAttribute("aria-autocomplete", "list");
     visible.setAttribute("aria-expanded", "false");
     visible.setAttribute("aria-controls", listId);
-
-    if (wrapper.hasAttribute("data-nullable")) {
-      var clear = document.createElement("button");
-      clear.type = "button";
-      clear.className = "link-button autocomplete-clear";
-      clear.textContent = "Clear";
-      clear.addEventListener("click", function () {
-        choose("", "");
-        visible.focus();
-      });
-      wrapper.appendChild(clear);
-    }
 
     var results = [];
     var active = -1;
@@ -65,29 +34,8 @@
       visible.removeAttribute("aria-activedescendant");
     }
 
-    function clearError() {
-      var describedBy = visible.getAttribute("aria-describedby");
-      if (describedBy) {
-        var message = document.getElementById(describedBy);
-        if (message && message.classList.contains("field-error")) {
-          message.remove();
-        }
-      }
-      visible.removeAttribute("aria-describedby");
-      visible.removeAttribute("aria-invalid");
-      var field = wrapper.closest(".field");
-      if (field) {
-        field.classList.remove("has-error");
-      }
-    }
-
-    function choose(id, text) {
-      hidden.value = id;
-      chosenText = text;
-      visible.value = text;
-      if (id !== "") {
-        clearError();
-      }
+    function pick(item) {
+      handlers.choose(item.id, item.text);
       close();
     }
 
@@ -128,7 +76,7 @@
         option.appendChild(key);
         option.addEventListener("mousedown", function (event) {
           event.preventDefault();
-          choose(item.id, item.text);
+          pick(item);
         });
         list.appendChild(option);
       });
@@ -168,17 +116,13 @@
     }
 
     visible.addEventListener("input", schedule);
-    visible.addEventListener("focus", function () {
-      if (visible.value === chosenText) {
-        visible.select();
-      }
-    });
+    visible.addEventListener("focus", handlers.focus);
     visible.addEventListener("blur", function () {
       window.clearTimeout(timer);
       sent += 1;
       shown = sent;
       close();
-      visible.value = chosenText;
+      handlers.restore();
     });
     visible.addEventListener("keydown", function (event) {
       if (event.key === "ArrowDown") {
@@ -197,16 +141,144 @@
         if (!list.hidden) {
           event.preventDefault();
           if (active >= 0 && results[active]) {
-            choose(results[active].id, results[active].text);
+            pick(results[active]);
           }
+        } else if (handlers.many) {
+          event.preventDefault();
         }
       } else if (event.key === "Escape") {
         if (!list.hidden) {
           event.preventDefault();
           close();
-          visible.value = chosenText;
+          handlers.restore();
         }
       }
+    });
+  }
+
+  function clearError(wrapper, visible) {
+    var describedBy = visible.getAttribute("aria-describedby");
+    if (describedBy) {
+      var message = document.getElementById(describedBy);
+      if (message && message.classList.contains("field-error")) {
+        message.remove();
+      }
+    }
+    visible.removeAttribute("aria-describedby");
+    visible.removeAttribute("aria-invalid");
+    var field = wrapper.closest(".field");
+    if (field) {
+      field.classList.remove("has-error");
+    }
+  }
+
+  function claim(wrapper) {
+    if (wrapper.getAttribute("data-enhanced") === "true") {
+      return false;
+    }
+    wrapper.setAttribute("data-enhanced", "true");
+    return true;
+  }
+
+  function enhance(wrapper) {
+    if (!claim(wrapper)) {
+      return;
+    }
+    var visible = wrapper.querySelector("input[type=text]");
+    var current = wrapper.querySelector(".fk-current");
+    var hidden = document.createElement("input");
+    hidden.type = "hidden";
+    hidden.name = visible.name;
+    hidden.value = visible.value;
+    visible.removeAttribute("name");
+    wrapper.appendChild(hidden);
+    if (current) {
+      current.hidden = true;
+    }
+
+    var chosenText = wrapper.getAttribute("data-repr") || hidden.value;
+    visible.value = chosenText;
+
+    function choose(id, text) {
+      hidden.value = id;
+      chosenText = text;
+      visible.value = text;
+      if (id !== "") {
+        clearError(wrapper, visible);
+      }
+    }
+
+    combobox(wrapper, visible, {
+      choose: choose,
+      focus: function () {
+        if (visible.value === chosenText) {
+          visible.select();
+        }
+      },
+      restore: function () {
+        visible.value = chosenText;
+      },
+      many: false,
+    });
+
+    if (wrapper.hasAttribute("data-nullable")) {
+      var clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "link-button autocomplete-clear";
+      clear.textContent = "Clear";
+      clear.addEventListener("click", function () {
+        choose("", "");
+        visible.focus();
+      });
+      wrapper.appendChild(clear);
+    }
+  }
+
+  function enhanceMany(wrapper) {
+    if (!claim(wrapper)) {
+      return;
+    }
+    var visible = wrapper.querySelector("input[type=text]");
+    var name = wrapper.getAttribute("data-name");
+    var list = document.getElementById(wrapper.getAttribute("data-list"));
+    if (!visible || !name || !list) {
+      return;
+    }
+    visible.removeAttribute("name");
+
+    function add(id, text) {
+      var boxes = list.querySelectorAll("input[type=checkbox]");
+      for (var index = 0; index < boxes.length; index += 1) {
+        if (boxes[index].value === id) {
+          boxes[index].checked = true;
+          return;
+        }
+      }
+      var item = document.createElement("li");
+      var label = document.createElement("label");
+      label.className = "check";
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.name = name;
+      box.value = id;
+      box.checked = true;
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(" " + text + " (#" + id + ")"));
+      item.appendChild(label);
+      list.appendChild(item);
+    }
+
+    combobox(wrapper, visible, {
+      choose: function (id, text) {
+        if (id !== "") {
+          add(id, text);
+          clearError(wrapper, visible);
+        }
+        visible.value = "";
+      },
+      focus: function () {},
+      restore: function () {},
+      many: true,
     });
   }
 
@@ -215,7 +287,11 @@
     if (scope.matches && scope.matches("[data-autocomplete]")) {
       enhance(scope);
     }
+    if (scope.matches && scope.matches("[data-autocomplete-many]")) {
+      enhanceMany(scope);
+    }
     scope.querySelectorAll("[data-autocomplete]").forEach(enhance);
+    scope.querySelectorAll("[data-autocomplete-many]").forEach(enhanceMany);
   }
 
   if (document.readyState === "loading") {

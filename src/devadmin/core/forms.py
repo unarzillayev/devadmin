@@ -310,7 +310,7 @@ _KINDS: dict[FieldType, _Kind] = {
     FieldType.JSON: _Kind("json", _json, _json_text),
     FieldType.UUID: _Kind("text", _uuid, _plain),
     FieldType.FK: _Kind("autocomplete", _key, _plain),
-    FieldType.M2M: _Kind("readonly", None, _plain),
+    FieldType.M2M: _Kind("links", None, _plain),
     FieldType.UNSUPPORTED: _Kind("readonly", None, _plain),
 }
 
@@ -374,9 +374,10 @@ def form_fields(admin: BoundAdmin, sensitive: set[str], *, is_new: bool, view_on
         if info is None or name in hidden:
             continue
         widget = _widget(info)
+        editable = info.editable or (info.type is FieldType.M2M and info.relation is not None)
         readonly = (
             view_only
-            or not info.editable
+            or not editable
             or name in admin.readonly_fields
             or widget == "readonly"
             or (info.pk and not is_new)
@@ -425,7 +426,7 @@ def parse_form(
 ) -> FormResult:
     result = FormResult(data={}, errors={}, raw={})
     for field in fields:
-        if field.readonly:
+        if field.readonly or field.widget == "links":
             continue
         info = field.info
         name = info.name

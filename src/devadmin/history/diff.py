@@ -1,7 +1,16 @@
 from typing import Any
 
 from devadmin.adapters.base import FieldInfo, ModelInfo
-from devadmin.history.encoding import encode_row, encode_value, is_nan, safe_text, tracked_fields
+from devadmin.history.encoding import (
+    SENSITIVE,
+    encode_row,
+    encode_value,
+    is_nan,
+    link_fields,
+    link_keys,
+    safe_text,
+    tracked_fields,
+)
 from devadmin.history.records import ChangeRecord
 
 CHANGED = {"changed": True}
@@ -18,6 +27,9 @@ def build_change(
     sensitive: set[str],
     fk_reprs_before: dict[str, str],
     fk_reprs_after: dict[str, str],
+    links_before: dict[str, Any] | None = None,
+    links_after: dict[str, Any] | None = None,
+    linked_from: list[dict[str, Any]] | None = None,
 ) -> ChangeRecord | None:
     if op not in ("create", "update", "delete"):
         raise ValueError(f"unknown op {op!r}")
@@ -28,19 +40,24 @@ def build_change(
 
     if op == "create":
         changes = _created(after, fields, sensitive, fk_reprs_after)
+        changes.update(_links_created(links_after or {}, fields, sensitive))
     elif op == "update":
         changes = _updated(before, after, fields, sensitive, fk_reprs_before, fk_reprs_after)
+        changes.update(_links_updated(links_before or {}, links_after or {}, fields, sensitive))
         if not changes:
             return None
     else:
-        changes = {}
+        changes = {"linked_from": linked_from} if linked_from else {}
 
     if op == "delete":
         snapshot = encode_row(before, fields, sensitive, fk_reprs_before)
+        snapshot.update(_links_deleted(links_before or {}, fields, sensitive))
     else:
         snapshot = encode_row(after, fields, sensitive, fk_reprs_after)
     field_labels = {
-        field.name: _field_label(field, sensitive) for field in fields if field.name in snapshot
+        field.name: _field_label(field, sensitive)
+        for field in fields
+        if field.name in snapshot or (op != "delete" and field.name in changes)
     }
     return ChangeRecord(
         model_key=info.key,
@@ -73,6 +90,38 @@ def _created(
         else:
             changes[field.name] = {"old": None, "new": encode_value(value, field, fk_reprs.get(field.name))}
     return changes
+
+
+def _links_created(after: dict[str, Any], fields: list[FieldInfo], sensitive: set[str]) -> dict[str, Any]:
+    changes = {}
+    for field in link_fields(fields):
+        new = after.get(field.name)
+        if field.name in sensitive or not isinstance(new, list) or not new:
+            continue
+        changes[field.name] = {"old": [], "new": new}
+    return changes
+
+
+def _links_updated(
+    before: dict[str, Any], after: dict[str, Any], fields: list[FieldInfo], sensitive: set[str]
+) -> dict[str, Any]:
+    changes = {}
+    for field in link_fields(fields):
+        old, new = before.get(field.name), after.get(field.name)
+        if field.name in sensitive or link_keys(old) is None or link_keys(new) is None:
+            continue
+        if link_keys(old) != link_keys(new):
+            changes[field.name] = {"old": old, "new": new}
+    return changes
+
+
+def _links_deleted(before: dict[str, Any], fields: list[FieldInfo], sensitive: set[str]) -> dict[str, Any]:
+    snapshot = {}
+    for field in link_fields(fields):
+        if field.name not in before:
+            continue
+        snapshot[field.name] = dict(SENSITIVE) if field.name in sensitive else before[field.name]
+    return snapshot
 
 
 def _updated(

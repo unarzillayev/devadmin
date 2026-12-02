@@ -859,6 +859,21 @@ class FakeAdapter:
     async def set_if(self, model, pk, field, expected, value):
         raise NotImplementedError
 
+    def link_fields(self):
+        return []
+
+    async def count_links(self, model, field, keys, side):
+        return {}
+
+    async def read_links(self, model, field, keys, side, limit):
+        return []
+
+    async def add_links(self, model, field, pk, targets):
+        return 0
+
+    async def remove_links(self, model, field, pk, targets):
+        return 0
+
 
 def _fake_site(overrides=None) -> Site:
     config = AdminConfig(
@@ -1287,3 +1302,26 @@ def test_an_adapter_without_query_keys_stops_startup():
     with pytest.raises(ConfigError) as caught:
         Site(config).build()
     assert str(caught.value).splitlines() == ["AdminConfig.adapter: must provide query_keys(model, query, limit)"]
+
+
+def test_an_adapter_without_the_link_methods_stops_startup():
+    class AdapterWithoutLinks(FakeAdapter):
+        link_fields = None
+        read_links = None
+        add_links = None
+
+    config = AdminConfig(
+        adapter=AdapterWithoutLinks(),
+        user_model="fake.Account",
+        login_field="email",
+        password_field="password_hash",
+        verify_password=lambda plain, hashed: False,
+        secret_key="fake-secret-key-0123456789",
+    )
+    with pytest.raises(ConfigError) as caught:
+        Site(config).build()
+    assert str(caught.value).splitlines() == [
+        "AdminConfig.adapter: must provide link_fields()",
+        "AdminConfig.adapter: must provide read_links(model, field, keys, side, limit)",
+        "AdminConfig.adapter: must provide add_links(model, field, pk, targets)",
+    ]

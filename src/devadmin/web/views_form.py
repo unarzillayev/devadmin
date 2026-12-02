@@ -1,6 +1,6 @@
 import logging
-from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import tzinfo
 from typing import Any
 from urllib.parse import quote, unquote
@@ -21,10 +21,21 @@ from devadmin.core.forms import (
     parse_form,
     resolve_fk_values,
 )
+from devadmin.core.links import key_text
 from devadmin.core.listing import BadRequest, ListParams, build_query
 from devadmin.core.options import ModelAdmin
 from devadmin.core.values import parse_scalar
 from devadmin.web import views_delete, views_export, views_history, views_undo
+from devadmin.web.links import (
+    LazySchema,
+    LinkChange,
+    LinkCheck,
+    LinkState,
+    apply_links,
+    check_links,
+    link_sets,
+    load_states,
+)
 from devadmin.web.deps import (
     client_address,
     ctx_of,
@@ -47,7 +58,8 @@ AUTOCOMPLETE_LIMIT = 20
 UNSUPPORTED_LIMIT = 200
 CANNOT_CREATE = "This model cannot be created from the panel."
 FIX_ERRORS = "Please correct the errors below."
-NOT_SHOWN = "Not shown"
+NOT_CHOOSABLE = "You cannot choose rows of this model, so these links cannot be changed here."
+NO_LINKS = "No links."
 EMPTY = "-"
 _NUMERIC = {FieldType.INT: "numeric", FieldType.DECIMAL: "decimal", FieldType.FLOAT: "decimal"}
 _TEXTUAL = frozenset({FieldType.STR, FieldType.TEXT})
@@ -74,6 +86,14 @@ class Saved:
 
 
 @dataclass(frozen=True)
+class LinkView:
+    value: str
+    text: str
+    checked: bool
+    hidden: bool
+
+
+@dataclass(frozen=True)
 class FieldView:
     name: str
     id: str
@@ -93,6 +113,8 @@ class FieldView:
     current_repr: str
     nullable: bool
     search_hint: str = ""
+    links: list[LinkView] = dataclass_field(default_factory=list)
+    link_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -121,28 +143,7 @@ def segments(request: Request) -> list[str]:
     return route[1:].split("/")
 
 
-class _LazySchema(Mapping[str, Mapping[str, FieldInfo]]):
-    def __init__(self, adapter: Any) -> None:
-        self.adapter = adapter
-        self._models: dict[str, Any] | None = None
-        self._described: dict[str, dict[str, FieldInfo]] = {}
-
-    def _infos(self) -> dict[str, Any]:
-        if self._models is None:
-            self._models = {info.key: info.model for info in self.adapter.list_models()}
-        return self._models
-
-    def __getitem__(self, key: str) -> Mapping[str, FieldInfo]:
-        if key not in self._described:
-            model = self._infos()[key]
-            self._described[key] = {field.name: field for field in self.adapter.describe(model)}
-        return self._described[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._infos())
-
-    def __len__(self) -> int:
-        return len(self._infos())
+_LazySchema = LazySchema
 
 
 def _key_converter(ctx: Any) -> Callable[[FieldInfo, str], Any]:
@@ -178,8 +179,6 @@ def _zone_hint(info: FieldInfo, zone_name: str) -> str | None:
 
 def _display(field: FormField, text: str, zone_name: str) -> str:
     info = field.info
-    if info.type is FieldType.M2M:
-        return NOT_SHOWN
     if info.type is FieldType.BOOL:
         if info.nullable:
             return {"1": "Yes", "0": "No"}.get(text, EMPTY)
@@ -237,6 +236,8 @@ class FormPage:
     errors: dict[str, str]
     form_error: str = ""
     view_only: bool = False
+    links: dict[str, LinkState] = dataclass_field(default_factory=dict)
+    link_check: LinkCheck | None = None
 
     async def render(self, status_code: int = 200) -> Response:
         request, admin, obj = self.request, self.admin, self.obj
@@ -289,6 +290,8 @@ class FormPage:
         autocomplete_url = None
         if target_visible and not field.readonly:
             autocomplete_url = url(request, "m", self.key, "autocomplete", field=name)
+        if info.type is FieldType.M2M:
+            return self._links_field(field)
         hint = None if field.readonly else _zone_hint(info, zone_name)
         return FieldView(
             name=name,
@@ -310,6 +313,85 @@ class FormPage:
             nullable=info.nullable,
             search_hint=search_hint(target) if autocomplete_url and target is not None else "",
         )
+
+
+    def _links_field(self, field: FormField) -> FieldView:
+        request = self.request
+        info = field.info
+        name = info.name
+        state = self.links.get(name) or LinkState(info, None, None)
+        check = self.link_check
+        wanted = check.wanted.get(name) if check is not None else None
+        extra = check.names.get(name, {}) if check is not None else {}
+        views = _link_views(state, wanted, extra)
+        if field.readonly:
+            views = [view for view in views if view.checked or view.hidden]
+        editable = not field.readonly
+        autocomplete_url = url(request, "m", self.key, "autocomplete", field=name) if editable else None
+        display = ", ".join(view.text for view in views) if views else NO_LINKS
+        return FieldView(
+            name=name,
+            id=f"field-{name}",
+            label=info.label,
+            widget="links",
+            readonly=field.readonly,
+            value="",
+            display=display,
+            link=None,
+            error=self.errors.get(name),
+            required=False,
+            options=[],
+            inputmode=None,
+            maxlength=None,
+            hint=None,
+            autocomplete_url=autocomplete_url,
+            current_repr="",
+            nullable=True,
+            search_hint=search_hint(state.target) if editable and state.target is not None else "",
+            links=views,
+            link_note=_link_note(state, field),
+        )
+
+
+def _link_views(state: LinkState, wanted: list[str] | None, extra: dict[str, str]) -> list[LinkView]:
+    current = [key_text(key) for key in state.current]
+    chosen = set(current if wanted is None else wanted)
+    views = []
+    for text in current:
+        name = state.names.get(text)
+        if name is None:
+            views.append(LinkView(text, f"#{text}", True, True))
+        else:
+            views.append(LinkView(text, f"{name} (#{text})", text in chosen, False))
+    listed = set(current)
+    for text in wanted or []:
+        if text not in listed and text in extra:
+            listed.add(text)
+            views.append(LinkView(text, f"{extra[text]} (#{text})", True, False))
+    return views
+
+
+def _link_note(state: LinkState, field: FormField) -> str:
+    if state.blocked is not None:
+        return state.blocked
+    if state.target is None or state.key is None:
+        return NOT_CHOOSABLE if state.current else ""
+    hidden = len(state.hidden)
+    if not hidden or field.readonly:
+        return ""
+    if hidden == 1:
+        return "1 linked row you cannot see is kept."
+    return f"{hidden} linked rows you cannot see are kept."
+
+
+def _with_links(fields: list[FormField], states: dict[str, LinkState]) -> list[FormField]:
+    result = []
+    for field in fields:
+        state = states.get(field.info.name)
+        if state is not None and not field.readonly and not state.editable:
+            field = replace(field, readonly=True)
+        result.append(field)
+    return result
 
 
 def _redirect(request: Request, key: str, obj: Any | None, message: str, allow_another: bool) -> Response:
@@ -341,17 +423,24 @@ async def add_page(request: Request, key: str) -> Response:
     if not admin.options.has_add_permission(request):
         raise HTTPException(404)
     fields = form_fields(admin, admin.sensitive, is_new=True, view_only=False)
+    states = await load_states(request, admin, None, fields)
+    fields = _with_links(fields, states)
     defaults = initial_values(fields, {}, ctx_of(request).site.zone)
     if request.method == "GET":
-        return await FormPage(request, admin, key, fields, None, {}, defaults, {}).render()
+        return await FormPage(request, admin, key, fields, None, {}, defaults, {}, links=states).render()
     result = _parsed(request, fields, None, {})
+    check = await check_links(request, states, fields, ctx_of(request).form)
     values = {**defaults, **result.raw}
-    if result.errors:
-        return await FormPage(request, admin, key, fields, None, {}, values, result.errors).render(400)
+    errors = {**result.errors, **check.errors}
+    if errors:
+        page = FormPage(request, admin, key, fields, None, {}, values, errors, links=states, link_check=check)
+        return await page.render(400)
     try:
-        saved = await _write(request, admin, None, result.data)
+        saved = await _write(request, admin, None, result.data, links=check.changes)
     except _Rejected as rejected:
-        page = FormPage(request, admin, key, fields, None, {}, values, {}, rejected.message)
+        page = FormPage(
+            request, admin, key, fields, None, {}, values, {}, rejected.message, links=states, link_check=check
+        )
         return await page.render(400)
     return _redirect(request, key, saved.obj, saved.message, allow_another=True)
 
@@ -366,26 +455,35 @@ async def change_page(request: Request, key: str, raw_pk: str) -> Response:
         raise HTTPException(404)
     if request.method == "GET":
         fields = form_fields(admin, admin.sensitive, is_new=False, view_only=not can_change)
+        states = await load_states(request, admin, obj, fields)
+        fields = _with_links(fields, states)
         row = ctx.adapter.to_dict(obj)
         values = initial_values(fields, row, ctx.site.zone)
-        page = FormPage(request, admin, key, fields, obj, row, values, {}, view_only=not can_change)
+        page = FormPage(request, admin, key, fields, obj, row, values, {}, view_only=not can_change, links=states)
         return await page.render()
     if not can_change:
         raise HTTPException(403)
     fields = form_fields(admin, admin.sensitive, is_new=False, view_only=False)
+    states = await load_states(request, admin, obj, fields)
+    fields = _with_links(fields, states)
     row = ctx.adapter.to_dict(obj)
     initial = initial_values(fields, row, ctx.site.zone)
     result = _parsed(request, fields, initial, row)
+    check = await check_links(request, states, fields, ctx.form)
     values = {**initial, **result.raw}
-    if result.errors:
-        return await FormPage(request, admin, key, fields, obj, row, values, result.errors).render(400)
-    if not result.data:
+    errors = {**result.errors, **check.errors}
+    if errors:
+        page = FormPage(request, admin, key, fields, obj, row, values, errors, links=states, link_check=check)
+        return await page.render(400)
+    if not result.data and not check.changes:
         message = f'{admin.label} "{short_repr(ctx.adapter.repr_of(obj))}" was not changed.'
         return _redirect(request, key, obj, message, allow_another=False)
     try:
-        saved = await _write(request, admin, obj, result.data)
+        saved = await _write(request, admin, obj, result.data, links=check.changes)
     except _Rejected as rejected:
-        page = FormPage(request, admin, key, fields, obj, row, values, {}, rejected.message)
+        page = FormPage(
+            request, admin, key, fields, obj, row, values, {}, rejected.message, links=states, link_check=check
+        )
         return await page.render(400)
     return _redirect(request, key, saved.obj, saved.message, allow_another=False)
 
@@ -401,11 +499,13 @@ async def _write(
     data: dict[str, Any],
     meta: dict | None = None,
     verb: str | None = None,
+    links: Mapping[str, LinkChange] | None = None,
 ) -> Saved:
+    links = dict(links or {})
     try:
-        if not _overridden(admin) or admin.options.transactional:
-            return await _write_in_transaction(request, admin, obj, data, meta, verb)
-        return await _write_through_service(request, admin, obj, data, meta, verb)
+        if not _overridden(admin) or admin.options.transactional or (obj is not None and not data):
+            return await _write_in_transaction(request, admin, obj, data, meta, verb, links)
+        return await _write_through_service(request, admin, obj, data, meta, verb, links)
     except _SaveFailed as failed:
         cause = failed.__cause__ or failed
         logger.error("save_model of %s raised", admin.info.key, exc_info=cause)
@@ -416,6 +516,8 @@ async def _write(
 
 async def _perform(request: Request, admin: BoundAdmin, obj: Any | None, data: dict[str, Any]) -> Any:
     is_new = obj is None
+    if not is_new and not data:
+        return obj
     if _overridden(admin):
         try:
             returned = await admin.options.save_model(request, obj, data, is_new)
@@ -430,9 +532,25 @@ async def _perform(request: Request, admin: BoundAdmin, obj: Any | None, data: d
             return await adapter.create(admin.info.model, data)
         return await adapter.update(obj, data)
     except adapter.write_errors as exc:
-        message = adapter.rejection_message(exc)
-        logger.warning("the database rejected a change to %s: %s", admin.info.key, message)
-        raise _Rejected(f"The database rejected this change: {message}") from None
+        raise _rejection(request, admin, exc) from None
+
+
+def _rejection(request: Request, admin: BoundAdmin, exc: BaseException) -> _Rejected:
+    message = ctx_of(request).adapter.rejection_message(exc)
+    logger.warning("the database rejected a change to %s: %s", admin.info.key, message)
+    return _Rejected(f"The database rejected this change: {message}")
+
+
+async def _write_links(request: Request, admin: BoundAdmin, saved: Any, links: Mapping[str, LinkChange]) -> None:
+    adapter = ctx_of(request).adapter
+    try:
+        await apply_links(ctx_of(request), admin.info.model, adapter.pk_of(saved), links)
+    except adapter.write_errors as exc:
+        raise _rejection(request, admin, exc) from None
+
+
+def _link_fields(links: Mapping[str, LinkChange]) -> list[FieldInfo]:
+    return [change.info for change in links.values()]
 
 
 async def _reload(request: Request, admin: BoundAdmin, obj: Any | None) -> Any | None:
@@ -445,16 +563,23 @@ async def _reload(request: Request, admin: BoundAdmin, obj: Any | None) -> Any |
     return await adapter.get(admin.info.model, pk)
 
 
-async def _record(request: Request, saved: Any, before: dict | None, meta: dict | None = None) -> None:
+async def _record(
+    request: Request,
+    saved: Any,
+    before: dict | None,
+    meta: dict | None = None,
+    links_before: dict[str, Any] | None = None,
+    links_after: dict[str, Any] | None = None,
+) -> None:
     ctx = ctx_of(request)
     kind = "create" if before is None else "update"
     async with ctx.history.action(
         actor=ctx.actor, summary="", kind=kind, source="panel", ip=client_address(request), meta=meta
     ) as act:
         if before is None:
-            await act.record_create(saved)
+            await act.record_create(saved, links=links_after)
         else:
-            await act.record_update(saved, before=before)
+            await act.record_update(saved, before=before, links_before=links_before, links_after=links_after)
 
 
 def _done(admin: BoundAdmin, request: Request, saved: Any, is_new: bool, verb: str | None = None) -> str:
@@ -469,27 +594,41 @@ async def _write_in_transaction(
     data: dict[str, Any],
     meta: dict | None = None,
     verb: str | None = None,
+    links: Mapping[str, LinkChange] | None = None,
 ) -> Saved:
     ctx = ctx_of(request)
     is_new = obj is None
+    links = links or {}
     async with ctx.adapter.atomic():
         before = None
+        links_before: dict[str, Any] = {}
         if not is_new:
             obj = await scoped_object(request, admin, ctx.adapter.pk_of(obj))
             before = ctx.history.snapshot(obj)
+            if links:
+                links_before = await link_sets(ctx, admin.info.key, ctx.adapter.pk_of(obj), _link_fields(links))
         written = await _perform(request, admin, obj, data)
         if is_new and written is None and _overridden(admin):
-            return Saved(None, _no_object(admin))
+            return Saved(None, _no_object(admin, bool(links)))
         saved = await _reload(request, admin, written)
         if saved is None:
             if is_new:
                 raise _NotCreated()
             raise HTTPException(404)
-        await _record(request, saved, before, meta)
+        links_after: dict[str, Any] = {}
+        if links:
+            await _write_links(request, admin, saved, links)
+            links_after = await link_sets(ctx, admin.info.key, ctx.adapter.pk_of(saved), _link_fields(links))
+        await _record(request, saved, before, meta, links_before, links_after)
     return Saved(saved, _done(admin, request, saved, is_new, verb))
 
 
-def _no_object(admin: BoundAdmin) -> str:
+def _no_object(admin: BoundAdmin, with_links: bool = False) -> str:
+    if with_links:
+        return (
+            f"{admin.label} was saved, but save_model returned no object,"
+            " so its links were not written and no history was recorded."
+        )
     return f"{admin.label} was saved, but save_model returned no object, so no history was recorded."
 
 
@@ -500,32 +639,51 @@ async def _write_through_service(
     data: dict[str, Any],
     meta: dict | None = None,
     verb: str | None = None,
+    links: Mapping[str, LinkChange] | None = None,
 ) -> Saved:
     ctx = ctx_of(request)
     is_new = obj is None
+    links = links or {}
     before = None if is_new else ctx.history.snapshot(obj)
+    links_before: dict[str, Any] = {}
+    if links and not is_new:
+        links_before = await link_sets(ctx, admin.info.key, ctx.adapter.pk_of(obj), _link_fields(links))
     written = await _perform(request, admin, obj, data)
     if written is None:
-        return Saved(None, _no_object(admin))
+        return Saved(None, _no_object(admin, bool(links)))
     saved = None
+    state = verb or ("added" if is_new else "changed")
     try:
         saved = await _reload(request, admin, written)
         if saved is None:
             text = short_repr(ctx.adapter.repr_of(written))
             message = f'{admin.label} "{text}" was saved, but it could not be found afterwards, so no history was recorded.'
             return Saved(None, message)
-        await _record(request, saved, before, meta)
+        if links:
+            try:
+                async with ctx.adapter.atomic():
+                    await _write_links(request, admin, saved, links)
+                    links_after = await link_sets(ctx, admin.info.key, ctx.adapter.pk_of(saved), _link_fields(links))
+                    await _record(request, saved, before, meta, links_before, links_after)
+            except _Rejected as rejected:
+                await _record(request, saved, before, meta)
+                text = short_repr(ctx.adapter.repr_of(saved))
+                reason = rejected.message.removeprefix("The database rejected this change: ")
+                return Saved(saved, f'{admin.label} "{text}" was {state}, but its links could not be written: {reason}')
+        else:
+            await _record(request, saved, before, meta)
     except Exception:
         logger.exception("the history entry for a saved %s could not be written", admin.info.key)
         text = short_repr(ctx.adapter.repr_of(saved if saved is not None else written))
-        state = verb or ("added" if is_new else "changed")
         return Saved(saved, f'{admin.label} "{text}" was {state}, but its history entry could not be written.')
     return Saved(saved, _done(admin, request, saved, is_new, verb))
 
 
 def _autocomplete_field(admin: BoundAdmin, name: str) -> FieldInfo:
     field = next((info for info in admin.fields if info.name == name), None)
-    if field is None or field.type is not FieldType.FK or field.relation is None or name not in admin.form_fields:
+    if field is None or field.type not in (FieldType.FK, FieldType.M2M) or field.relation is None:
+        raise HTTPException(404)
+    if name not in admin.form_fields or name in admin.sensitive:
         raise HTTPException(404)
     return field
 
@@ -551,6 +709,8 @@ async def autocomplete(request: Request, key: str) -> Response:
         rows = await ctx.adapter.query(target.info.model, query, 0, AUTOCOMPLETE_LIMIT)
     except RejectedValue:
         return JSONResponse({"results": []})
+    if field.type is FieldType.M2M:
+        rows = [row for row in rows if target.options.has_view_permission(request, row)]
     results = [
         {"id": str(ctx.adapter.to_dict(row).get(stored.column)), "text": ctx.adapter.repr_of(row)} for row in rows
     ]

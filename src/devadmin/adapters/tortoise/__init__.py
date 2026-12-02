@@ -1,12 +1,21 @@
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import Any
+from typing import Any, Literal
 
 from tortoise.exceptions import FieldError, IntegrityError, ValidationError
 from tortoise.transactions import in_transaction
 
-from devadmin.adapters.base import Choice, FieldInfo, M2MLinks, ModelInfo, Query, RejectedValue, RelatedRows
-from devadmin.adapters.tortoise import introspect, queries, related
+from devadmin.adapters.base import (
+    Choice,
+    FieldInfo,
+    LinkField,
+    M2MLinks,
+    ModelInfo,
+    Query,
+    RejectedValue,
+    RelatedRows,
+)
+from devadmin.adapters.tortoise import introspect, links, queries, related
 from devadmin.adapters.tortoise.store import TortoiseHistoryStore
 
 REJECTION_MESSAGE_LIMIT = 200
@@ -82,6 +91,25 @@ class TortoiseAdapter:
 
     async def related_choices(self, model: Any, field: str, term: str, limit: int) -> list[Choice]:
         return await queries.related_choices(model, field, term, limit)
+
+    def link_fields(self) -> list[LinkField]:
+        return links.link_fields()
+
+    async def count_links(
+        self, model: Any, field: str, keys: list[Any], side: Literal["owner", "target"]
+    ) -> dict[Any, int]:
+        return await links.count_links(model, field, keys, side)
+
+    async def read_links(
+        self, model: Any, field: str, keys: list[Any], side: Literal["owner", "target"], limit: int
+    ) -> list[tuple[Any, Any]]:
+        return await links.read_links(model, field, keys, side, limit)
+
+    async def add_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int:
+        return await links.add_links(model, field, pk, targets)
+
+    async def remove_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int:
+        return await links.remove_links(model, field, pk, targets)
 
     async def fk_reprs(self, obj: Any) -> dict[str, str]:
         return await queries.fk_reprs(obj)

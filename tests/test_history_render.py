@@ -136,3 +136,63 @@ def test_a_date_time_already_in_the_display_zone_keeps_its_stored_text():
     change = _change({"at": {"old": "2026-12-01T10:30:00+00:00", "new": "2026-12-01T10:30:00.5+00:00"}}, MOMENT_LABELS)
     (at,) = render_change(change, MOMENTS)
     assert (at.old, at.new) == ("2026-12-01T10:30:00+00:00", "2026-12-01T10:30:00.5+00:00")
+
+
+# Many-to-many links
+
+
+def _links_change(op, changes=None, snapshot=None, labels=None):
+    return ChangeRecord(
+        model_key="models.Book",
+        object_pk="1",
+        object_repr="Old",
+        op=op,
+        changes=changes or {},
+        snapshot=snapshot or {},
+        field_labels=labels or {"tags": {"label": "Tags", "type": "m2m"}},
+    )
+
+
+LINK_FIELDS = [_field("tags", FieldType.M2M)]
+
+
+def test_a_link_change_shows_what_was_removed_and_added():
+    old = [{"pk": 1, "repr": "classic"}, {"pk": 2, "repr": "russian"}]
+    new = [{"pk": 2, "repr": "russian"}, {"pk": 3, "repr": None}]
+    [row] = render_change(_links_change("update", {"tags": {"old": old, "new": new}}), LINK_FIELDS)
+    assert (row.label, row.old, row.new) == ("Tags", "Removed: classic (#1)", "Added: #3")
+    [created] = render_change(_links_change("create", {"tags": {"old": [], "new": old}}), LINK_FIELDS)
+    assert (created.old, created.new) == ("-", "Added: classic (#1), russian (#2)")
+
+
+def test_a_delete_shows_its_links_and_the_links_to_it():
+    from devadmin.history.render import linked_from_rows
+
+    snapshot = {"tags": [{"pk": 1, "repr": "clas‮sic"}], "topics": {"count": 900}}
+    labels = {"tags": {"label": "Tags", "type": "m2m"}, "topics": {"label": "Topics", "type": "m2m"}}
+    rows = render_change(_links_change("delete", snapshot=snapshot, labels=labels), LINK_FIELDS)
+    assert [(row.label, row.old, row.removed) for row in rows] == [
+        ("Tags", "clas�sic (#1)", False),
+        ("Topics", "900 links, too many to record", True),
+    ]
+    change = _links_change(
+        "delete",
+        changes={"linked_from": [
+            {"model": "models.Review", "field": "books", "rows": [{"pk": 7, "repr": "R"}]},
+            {"model": "models.Shelf", "field": "books", "count": 600},
+            "junk",
+        ]},
+    )
+    shown = linked_from_rows(change, lambda model, field: f"{model}/{field}")
+    assert [(row.label, row.old) for row in shown] == [
+        ("models.Review/books", "R (#7)"),
+        ("models.Shelf/books", "600 links, too many to record"),
+    ]
+    assert linked_from_rows(_links_change("update", {"tags": {"old": [], "new": []}}), str) == []
+
+
+def test_unreadable_link_values_fall_back_to_their_text():
+    [row] = render_change(_links_change("update", {"tags": {"old": "x", "new": [1]}}), LINK_FIELDS)
+    assert (row.old, row.new) == ("x", "[1]")
+    [sensitive] = render_change(_links_change("update", {"tags": {"changed": True}}), LINK_FIELDS)
+    assert sensitive.sensitive

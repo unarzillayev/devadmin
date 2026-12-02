@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from devadmin.adapters.base import Adapter, FieldInfo, FieldType, Filter, ModelInfo, Query
@@ -30,6 +30,9 @@ class _Pending:
     after: dict | None
     fk_reprs_before: dict[str, str]
     fk_reprs_after: dict[str, str]
+    links_before: dict[str, Any] = field(default_factory=dict)
+    links_after: dict[str, Any] = field(default_factory=dict)
+    linked_from: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -47,6 +50,9 @@ class _Pending:
             self.model.sensitive,
             self.fk_reprs_before,
             self.fk_reprs_after,
+            self.links_before,
+            self.links_after,
+            self.linked_from,
         )
 
 
@@ -57,18 +63,24 @@ class ActionCollector:
         self._items: list[_Pending | ChangeRecord] = []
         self._open: dict[tuple[str, str], _Pending] = {}
 
-    async def record_create(self, obj: Any) -> None:
+    async def record_create(self, obj: Any, *, links: dict[str, Any] | None = None) -> None:
         self._ensure_open()
         adapter = self.history.adapter
         model = self.history._model(type(obj))
         after = self.history.snapshot(obj)
         fk_reprs_after = await adapter.fk_reprs(obj)
-        self._merge(
-            _Pending("create", model, adapter.pk_of(obj), adapter.repr_of(obj), None, after, {}, fk_reprs_after)
-        )
+        pending = _Pending("create", model, adapter.pk_of(obj), adapter.repr_of(obj), None, after, {}, fk_reprs_after)
+        pending.links_after = dict(links or {})
+        self._merge(pending)
 
     async def record_update(
-        self, obj: Any, *, before: dict, fk_reprs_before: dict[str, str] | None = None
+        self,
+        obj: Any,
+        *,
+        before: dict,
+        fk_reprs_before: dict[str, str] | None = None,
+        links_before: dict[str, Any] | None = None,
+        links_after: dict[str, Any] | None = None,
     ) -> None:
         self._ensure_open()
         adapter = self.history.adapter
@@ -76,7 +88,18 @@ class ActionCollector:
         pk = adapter.pk_of(obj)
         after = self.history.snapshot(obj)
         probe = build_change(
-            "update", model.info, pk, "", before, after, model.fields, model.sensitive, {}, {}
+            "update",
+            model.info,
+            pk,
+            "",
+            before,
+            after,
+            model.fields,
+            model.sensitive,
+            {},
+            {},
+            links_before,
+            links_after,
         )
         if probe is None and (model.info.key, safe_text(pk)) not in self._open:
             return
@@ -95,15 +118,28 @@ class ActionCollector:
                 after=after,
                 fk_reprs_before=unchanged | fk_reprs_before,
                 fk_reprs_after=fk_reprs_after,
+                links_before=dict(links_before or {}),
+                links_after=dict(links_after or {}),
             )
         )
 
     async def record_delete(
-        self, info: ModelInfo, pk: Any, repr: str, before: dict, fk_reprs_before: dict[str, str] | None = None
+        self,
+        info: ModelInfo,
+        pk: Any,
+        repr: str,
+        before: dict,
+        fk_reprs_before: dict[str, str] | None = None,
+        *,
+        links: dict[str, Any] | None = None,
+        linked_from: list[dict[str, Any]] | None = None,
     ) -> None:
         self._ensure_open()
         model = self.history._model(info.model)
-        self._merge(_Pending("delete", model, pk, repr, before, None, dict(fk_reprs_before or {}), {}))
+        pending = _Pending("delete", model, pk, repr, before, None, dict(fk_reprs_before or {}), {})
+        pending.links_before = dict(links or {})
+        pending.linked_from = list(linked_from or [])
+        self._merge(pending)
 
     def add(self, change: ChangeRecord) -> None:
         self._ensure_open()
@@ -126,6 +162,8 @@ class ActionCollector:
             current.after = pending.after
             current.fk_reprs_after = pending.fk_reprs_after
             current.repr = pending.repr
+            current.links_before = pending.links_before | current.links_before
+            current.links_after = current.links_after | pending.links_after
             return
         del self._open[pending.key]
         if current.op == "create":
@@ -135,6 +173,9 @@ class ActionCollector:
         current.after = None
         current.fk_reprs_after = {}
         current.repr = pending.repr
+        current.links_before = pending.links_before | current.links_before
+        current.links_after = {}
+        current.linked_from = pending.linked_from
 
     def _absorb(self, child: "ActionCollector") -> None:
         self._ensure_open()

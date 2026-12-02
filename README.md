@@ -318,8 +318,8 @@ returns a Starlette `Response`, the panel returns it; otherwise it redirects to 
 | `has_add_permission(request)` | `True` | `False` removes the add page. |
 | `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
 | `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
-| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page and its CSV export, to the autocomplete of foreign keys that point at this model, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
-| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. A revert writes through it like the change form; a restore does not (see [Restoring a deleted object](#restoring-a-deleted-object)). |
+| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page and its CSV export, to the autocomplete of foreign keys and many-to-many fields that point at this model and to the rows such a field may be linked to, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
+| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. Many-to-many links are never in `data`: the panel writes them itself after the method returns; see [Many-to-many fields](#many-to-many-fields). A revert writes through it like the change form; a restore does not (see [Restoring a deleted object](#restoring-a-deleted-object)). |
 | `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
 
 For a model in `read_only_models` the panel replaces the add, change and delete permissions with a
@@ -331,12 +331,14 @@ A model with no class gets: the primary key and up to five scalar fields as colu
 many-to-many, JSON, long text and sensitive fields are skipped); search by exact primary key and by the
 start of each unique string field; a filter for each boolean and enum field; newest first by primary
 key; 50 rows per page; a form with every non-sensitive field. Primary keys of existing rows, generated
-keys, automatic timestamps, many-to-many fields and field types the adapter does not support are
-read-only in the form.
+keys, automatic timestamps and field types the adapter does not support are read-only in the form. A
+many-to-many field declared on the model is an editable field of the form; see
+[Many-to-many fields](#many-to-many-fields). The other side of the relation (the accessor that the
+target model gets) is not shown.
 
-The search of a model also serves the autocomplete box of every foreign key that points at it. A
-model with no class is therefore found in those boxes only by its key and its unique string fields;
-give the target model `search_fields` (for example `["name"]`) to find its rows by name.
+The search of a model also serves the autocomplete box of every foreign key and many-to-many field that
+points at it. A model with no class is therefore found in those boxes only by its key and its unique
+string fields; give the target model `search_fields` (for example `["name"]`) to find its rows by name.
 
 A row is named by its model's `__str__`. A model without one is named by the first non-empty value
 among its string fields `name`, `title`, `full_name`, `email`, `username`, `code`, `slug`, `label` and
@@ -346,6 +348,47 @@ change was made, so older entries keep the old name.
 The home page lists every model once, grouped and sorted by singular name, with links to add and to open
 it, next to the ten most recent actions. The other pages carry the same groups in a sidebar with a filter box; `/` moves the
 cursor into it.
+
+### Many-to-many fields
+
+A many-to-many field declared on the model (the model that has the `ManyToManyField`) is a field of the
+add and change forms, like any other. `fields` and `fieldsets` place it, `exclude` removes it,
+`readonly_fields` shows it without letting it be changed, and a model in `read_only_models` (or a user
+without change permission) sees it read-only. A field whose name matches `sensitive_patterns` is never
+shown or changed.
+
+- The form lists the rows currently linked, each with a checked box: uncheck a box to remove that link.
+  Below the list, a search box finds rows of the target model with the same autocomplete as a foreign
+  key (the target's `search_fields`, its `get_queryset_filters`, and view permission on it); choosing a
+  row adds it to the list, checked. Without JavaScript, the box is a plain text input: the key of one
+  row typed into it is added on Save.
+- The form submits the complete list of wanted keys, as a field repeated once per checked row, plus one
+  empty entry that marks the field as submitted. The panel compares that list with the stored links and
+  writes only the difference. The order of the list does not matter, a key given twice counts once, and
+  a POST that does not contain the field at all leaves the links alone.
+- A row may be added only when the user could choose it in the search box: its key must be of the
+  target's key type, the row must exist, be inside the target's `get_queryset_filters`, and pass the
+  target's `has_view_permission(request, obj)`. Otherwise the whole form is refused with an error on
+  the field (`Not a valid choice: #12.`), and nothing is written.
+- A linked row the user may not see (outside that scope, refused by `has_view_permission`, or of a
+  target model the user may not view or that is not in the panel) is shown by its key only, never by
+  its name, and is kept: the user cannot remove it, and a POST that leaves it out keeps it. When the
+  target model is not viewable or not in the panel, the field is read-only.
+- A field with more than 500 links is shown read-only, with the reason, and adding links beyond 500 is
+  refused with an error on the field. So that a form always fits the form parser's limit of 1000
+  fields, the links of all the editable many-to-many fields of one form count against a budget of 800:
+  a field that would go beyond it is shown read-only and says so.
+- Links are written in the same transaction as the object's own save and its history entry. On the add
+  form they are written after the object is created.
+- With an overridden `save_model`, `data` holds only the object's own fields. The panel writes the links
+  after the method returns, to the object it returned for a create. With `transactional = True` the
+  method, the links and the history entry share one transaction, so a method that raises rolls
+  everything back, and a refused link rolls back the method's writes too. Without it, the method runs
+  first on its own, as described in [How the panel writes](#how-the-panel-writes): a method that raises
+  leaves the links unwritten, and if the database then refuses a link, the object stays saved, the
+  links are not written, and the message says so. When only links changed, `save_model` is not called;
+  the panel writes the links and the history entry in one transaction.
+- List pages and CSV exports are unchanged: a list column cannot be a many-to-many field.
 
 ### Validation
 
@@ -361,7 +404,7 @@ Class attributes that are not options must start with an underscore.
 Read this before you let the panel touch production data.
 
 - An untouched Save writes nothing and records nothing. Only fields the user actually changed are
-  written.
+  written, and only the many-to-many links that were added or removed.
 - The panel's own create and update, and the history entry for it, commit in one transaction, or
   neither does.
 - For an ordinary model the adapter writes only the changed columns. A model with its own `save()`
@@ -393,7 +436,8 @@ Read this before you let the panel touch production data.
 - For a create, an overridden `save_model` must return the created object. If it returns `None`, the
   row is saved but no history is recorded, and the panel says so.
 - History for an action covers the selected rows only: a row that changed is recorded as an update, a
-  row that disappeared as a delete. Rows of other models the action changed are not recorded.
+  row that disappeared as a delete. Rows of other models the action changed are not recorded, and
+  neither are many-to-many links, whether the action changed them or removed them with a row.
 - A decimal value that needs more digits than Python's decimal context precision (28 by default,
   counting the field's decimal places) is refused on create and update with `<Field> is out of range`,
   before anything is written. A decimal error raised by your own `save()` or `pre_save` code is not
@@ -412,9 +456,15 @@ Read this before you let the panel touch production data.
   happen. Form pages, by contrast, show only the stored key of a foreign-key target the user may not
   view.
 - Many-to-many links are counted on the page only for relations whose link rows the database removes
-  by cascade. They are not recorded in history. Deleting an object that still has a many-to-many link
-  declared with `on_delete=RESTRICT` (or `NO_ACTION`) is refused by the database, and the panel shows
-  the refusal.
+  by cascade. Deleting an object that still has a many-to-many link declared with `on_delete=RESTRICT`
+  (or `NO_ACTION`) is refused by the database, and the panel shows the refusal. Link rows of a relation
+  declared with `db_constraint=False` stay in their table and are neither counted nor recorded.
+- The links the database removes with a deleted object are recorded in that object's delete entry, for
+  the selected objects and for every row removed by cascade alike, so that a restore can put them back;
+  see [What an entry contains](#what-an-entry-contains). That covers both sides: the links of the
+  object's own many-to-many fields, and the links that point at it from a field declared on another
+  model (deleting a tag records which books were linked to it). Up to 500 links are recorded per object
+  and field; beyond that only their number is.
 - On confirmation, inside one transaction, the related rows are collected again, every affected row is
   snapshotted, the object is deleted, and the object, every cascaded row and every unlinked row are
   recorded under one history action. The action's `meta` lists the objects the user chose, as
@@ -434,10 +484,11 @@ Read this before you let the panel touch production data.
 - Blocking rows are shown but do not stop the call, since your routine may deal with them. The other
   refusals above still apply.
 - Before calling your routine the panel collects: the selected objects, their cascade closure, the rows
-  a plain delete would unlink, and up to 100 rows that would block a plain delete. After the routine
-  returns it reads those rows again and records what it finds, under one action: a row that is gone is
-  a delete, a row that changed is an update (a soft delete, for example). This holds with and without
-  `transactional`.
+  a plain delete would unlink, up to 100 rows that would block a plain delete, and the many-to-many
+  links of all these rows that a plain delete would remove. After the routine returns it reads those
+  rows again and records what it finds, under one action: a row that is gone is a delete, with the
+  links collected before the call, and a row that changed is an update (a soft delete, for example),
+  without links. This holds with and without `transactional`.
 - Anything the routine touches outside that set is not recorded: other tables, children of blocking
   rows, blocking rows beyond the first 100. A routine that does more should write its own history with
   [`devadmin.history.action`](#recording-history-from-your-own-code).
@@ -541,12 +592,37 @@ Values are stored in a JSON form that describes itself: decimals and dates as st
 and label, foreign keys as the target's key and text, so they still read correctly after the target is
 deleted.
 
+Many-to-many links are stored in the same JSON columns; the tables are unchanged.
+
+- A create or an update made through the panel's forms, a revert and a restore record a change of
+  links as a change of that field, typed `m2m` in the field labels: `{"old": [...], "new": [...]}`, the
+  whole set before and after, each linked row as `{"pk": <key>, "repr": <its name then>}`, ordered by
+  key. A create records the field only when it has links. Names are captured the way foreign-key names
+  are, when the change is made. Links changed by your own code, by an action or inside
+  `history.action` are not recorded.
+- A delete entry stores, in its snapshot under the field's name, the rows each of the object's
+  many-to-many fields linked to, in the same form (an empty list when there were none). Above 500 links
+  in one field it stores only `{"count": <number>}`.
+- A delete entry also stores the links that pointed at the object from fields of other models, in its
+  `changes` (which a delete entry otherwise leaves empty), as `"linked_from": [{"model": <model key>,
+  "field": <field name>, "rows": [{"pk": ..., "repr": ...}]}]`, one item per such field, with
+  `"count"` instead of `"rows"` above 500 links.
+- History pages show a change of links as what was removed and what was added, not as two lists, and
+  the links of a delete entry as a list, with the links from other models as "Linked from Books (Tags)"
+  rows. The name of a linked row is shown only to a user who may view its model and, when that model's
+  admin class overrides `has_view_permission` or `get_queryset_filters`, only for rows that exist, are
+  inside its scope and pass `has_view_permission(request, obj)`. Others see the key only (`#12`), and a
+  model they may not view is named by its model key.
+- Entries written by 0.1 and 0.2 have no link data and are shown as before.
+
 History is rendered from the stored rows only and never loaded back into model classes, so it stays
 readable after schema changes. A field that no longer exists is shown with its stored label and marked
 "(removed)".
 
 Sensitive fields are masked: a change records only that the field changed, with no values, and
-snapshots hold no value for them. `exclude` is a form-layout option, not access control: fields it
+snapshots hold no value for them. A sensitive many-to-many field is never changed by the panel, a delete
+stores it masked, without keys, and links to a deleted row from another model's sensitive field are not
+stored. `exclude` is a form-layout option, not access control: fields it
 removes from the form still appear in history. Use `sensitive_patterns` to hide a value everywhere.
 
 ### History pages
@@ -608,6 +684,13 @@ for another object's action, and for a user without that permission (403 on POST
   see what would be overwritten.
 - Any update entry can be reverted this way, including one recorded by an action, by a delete routine,
   or by a restore that put a reference back.
+- A change of many-to-many links is reverted by putting the field back to its old set: links the change
+  added are removed and links it removed are added again, through the same checks as the form. A row of
+  the old set that no longer exists, or that the user could not choose in the form, is skipped and
+  listed on the page; it never blocks the revert. Links to rows the user may not see are kept, as in the
+  form. The field is left out, with the reason, when the form does not let the user edit it, when it
+  has more than 500 links, and when the user may not view its target model. The links are written with
+  the other fields, in the same transaction as the history entry.
 
 ### Restoring a deleted object
 
@@ -722,8 +805,24 @@ tab) redirects to the row with a message that it already exists. The history of 
   of kind `create` whose `meta` holds `"restore"` with the same fields as a revert, naming the delete
   action. History pages show its kind as `restore`. The object's history then shows its whole life:
   created, changed, deleted, restored. A restored object can be deleted and restored again.
-- Many-to-many link rows are not recorded in history, so a restore does not bring them back. The page
-  says so when a restored model has many-to-many links.
+- A restore puts back the many-to-many links recorded in the delete entry (see
+  [What an entry contains](#what-an-entry-contains)), for the object and for every row restored with
+  it, after all rows are inserted and in the same transaction:
+  - A restored row's own links come back to each linked row that exists, or is restored in the same
+    operation, and that the user could choose in the form. The field must be editable for the user in
+    the form of that model (not in `readonly_fields`, not left out of the form, not sensitive).
+  - Links that pointed at a restored row from another model's field come back for each row of that
+    model that exists (or is restored in the same operation), lies inside its `get_queryset_filters`,
+    may be changed by the user (`has_change_permission`) and has fewer than 500 links in that field,
+    when that model is in the panel, is viewable, does not override `save_model` and lets the user edit
+    that field in its form. Each such row is recorded as an update of that field under the restore
+    action.
+  - Every link that is not put back is listed on the page under "Links that will not be put back", by
+    key, with the reason. It never blocks the restore. The message after the restore says how many
+    links were put back.
+  - The value table shows each field's recorded links. For a delete entry without link data (written by
+    0.1 or 0.2) it says "Links were not recorded for this entry, so they are not restored."; links
+    recorded only as a number are not restored either, and the page says so.
 
 ### Recording history from your own code
 
@@ -818,13 +917,14 @@ object).
 ### Sensitive fields and permissions
 
 - A field whose name contains one of `sensitive_patterns` (`password`, `secret`, `token`, `hash` by
-  default) is hidden from lists and forms and masked in history. It cannot be named in `list_display`,
+  default), many-to-many fields included, is hidden from lists and forms and masked in history. It cannot be named in `list_display`,
   `search_fields`, `list_filter`, `fields`, `fieldsets` or `readonly_fields`. Passwords therefore cannot
   be set from the panel, not even by a restore, which leaves them empty or at their default. A model's own primary key is still shown and searchable when its name matches.
 - A user who passes login can do everything by default. `read_only_models`, `exclude_models` and the
   `has_*_permission` methods narrow that.
 - `get_queryset_filters` scopes the rows the panel reaches: the list page and its CSV export,
-  foreign-key autocomplete, bulk actions, and the change, delete and history pages, which answer 404 for a row outside it, the
+  foreign-key and many-to-many autocomplete and the rows a many-to-many field may be linked to, bulk
+  actions, and the change, delete and history pages, which answer 404 for a row outside it, the
   same as for a missing row. An edit may move a row out of the scope. The history of a deleted row is
   hidden (404) for an admin class that defines `get_queryset_filters`. It is still a row scope, not a
   permission system: to refuse a row by rule, use the `has_*_permission` methods, which receive the
@@ -890,11 +990,12 @@ Errors are one line on stderr starting with `error: `, warnings start with `warn
 
 - The interface is in English only.
 - Rows cannot be edited on the list page. There are no inlines.
-- Revert and restore can only write what history stored: values of sensitive fields and
-  many-to-many links do not come back, and a model whose class overrides `save_model` cannot be
-  restored from the panel.
-- Many-to-many relations are shown read-only, and their link rows are not recorded in history or
-  restored.
+- Revert and restore can only write what history stored: values of sensitive fields, the links of
+  delete entries written before 0.3 and links beyond 500 per object and field do not come back, and a
+  model whose class overrides `save_model` cannot be restored from the panel.
+- The reverse side of a many-to-many relation is not shown in the target model's form, a many-to-many
+  field with more than 500 links is read-only, and links changed by actions or by your own code are not
+  recorded. A delete routine's soft delete is recorded without links.
 - There is no CSV import.
 - Tortoise ORM is the only adapter. The adapter interface is internal and may change.
 - History tables and your models must share one database connection.

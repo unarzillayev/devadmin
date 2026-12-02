@@ -50,6 +50,43 @@ def tracked_fields(fields: list[FieldInfo]) -> list[FieldInfo]:
     return [field for field in fields if field.type is not FieldType.M2M]
 
 
+def link_fields(fields: list[FieldInfo]) -> list[FieldInfo]:
+    return [field for field in fields if field.type is FieldType.M2M]
+
+
+def encode_key(value: Any) -> Any:
+    try:
+        return _encode(value, ())
+    except Exception:
+        return safe_repr(value)
+
+
+def _link_order(item: dict) -> tuple[int, Any]:
+    pk = item.get("pk")
+    if isinstance(pk, int) and not isinstance(pk, bool):
+        return 0, pk
+    return 1, safe_text(pk)
+
+
+def encode_links(items: list[tuple[Any, str | None]]) -> list[dict[str, Any]]:
+    encoded: dict[str, dict[str, Any]] = {}
+    for key, text in items:
+        entry = {"pk": encode_key(key), "repr": None if text is None else safe_text(text)}
+        encoded.setdefault(safe_text(entry["pk"]), entry)
+    return sorted(encoded.values(), key=_link_order)
+
+
+def link_keys(value: Any) -> set[str] | None:
+    if not isinstance(value, list):
+        return None
+    keys = set()
+    for item in value:
+        if not isinstance(item, dict) or "pk" not in item:
+            return None
+        keys.add(safe_text(item["pk"]))
+    return keys
+
+
 def _encode_for_field(value: Any, field: FieldInfo, fk_repr: str | None) -> Any:
     if value is None:
         return None

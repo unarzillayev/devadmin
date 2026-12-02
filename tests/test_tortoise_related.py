@@ -630,3 +630,79 @@ def test_the_link_count_reads_the_through_table_unqualified(db, monkeypatch):
     sql = statement.get_sql()
     assert 'FROM "book_tag"' in sql
     assert "audit" not in sql
+
+
+# Link rows of many-to-many fields
+
+
+def test_link_fields_list_declared_fields_and_whether_a_delete_removes_their_links(kinds_db, adapter):
+    from devadmin.adapters.base import LinkField
+
+    fields = {(link.model_key, link.field): link for link in adapter.link_fields()}
+    assert fields[("models.Book", "tags")] == LinkField("models.Book", "tags", "models.Tag", True)
+    assert fields[("kinds.Peer", "friends")] == LinkField("kinds.Peer", "friends", "kinds.Peer", True)
+    assert not fields[("kinds.Crate", "held")].removed_with_ends
+    assert not fields[("kinds.Crate", "loose")].removed_with_ends
+    assert fields[("kinds.Crate", "kept")].removed_with_ends
+    assert ("models.Tag", "books") not in fields
+
+
+async def test_links_are_added_read_counted_and_removed_by_key(db, adapter):
+    author = await Author.create(name="A")
+    book = await Book.create(title="T", isbn="1", price=1, status="draft", author=author)
+    other = await Book.create(title="U", isbn="2", price=1, status="draft", author=author)
+    first, second, third = [await Tag.create(name=name) for name in ("a", "b", "c")]
+    assert await adapter.add_links(Book, "tags", book.id, [first.id, second.id]) == 2
+    assert await adapter.add_links(Book, "tags", book.id, [second.id, third.id, third.id]) == 1
+    await adapter.add_links(Book, "tags", other.id, [first.id])
+    assert await adapter.read_links(Book, "tags", [book.id], "owner", 10) == [
+        (book.id, first.id), (book.id, second.id), (book.id, third.id)
+    ]
+    assert await adapter.read_links(Book, "tags", [book.id], "owner", 2) == [(book.id, first.id), (book.id, second.id)]
+    assert await adapter.read_links(Book, "tags", [first.id], "target", 10) == [(book.id, first.id), (other.id, first.id)]
+    assert await adapter.count_links(Book, "tags", [book.id, other.id], "owner") == {book.id: 3, other.id: 1}
+    assert await adapter.count_links(Book, "tags", [first.id, third.id], "target") == {first.id: 2, third.id: 1}
+    assert await adapter.remove_links(Book, "tags", book.id, [first.id, third.id]) == 2
+    assert [tag.id for tag in await book.tags.all()] == [second.id]
+    assert [tag.id for tag in await other.tags.all()] == [first.id]
+    assert await adapter.add_links(Book, "tags", book.id, []) == 0
+    assert await adapter.remove_links(Book, "tags", book.id, []) == 0
+
+
+async def test_links_to_uuid_and_string_keys(kinds_db, adapter):
+    gadget = await Gadget.create(code="g")
+    key = await CharKey.create(code="K-1")
+    shelf = await Shelf.create()
+    await adapter.add_links(Shelf, "gadgets", shelf.id, [gadget.id])
+    await adapter.add_links(Shelf, "keys", shelf.id, ["K-1"])
+    assert await adapter.read_links(Shelf, "gadgets", [shelf.id], "owner", 10) == [(shelf.id, gadget.id)]
+    assert await adapter.read_links(Shelf, "gadgets", [gadget.id], "target", 10) == [(shelf.id, gadget.id)]
+    assert await adapter.read_links(Shelf, "keys", [shelf.id], "owner", 10) == [(shelf.id, "K-1")]
+    assert await adapter.count_links(Shelf, "gadgets", [gadget.id], "target") == {gadget.id: 1}
+    assert [row.id for row in await shelf.gadgets.all()] == [gadget.id]
+    assert [row.id for row in await key.shelves.all()] == [shelf.id]
+    assert await adapter.remove_links(Shelf, "gadgets", shelf.id, [gadget.id]) == 1
+    assert await shelf.gadgets.all() == []
+
+
+async def test_self_referential_links_with_a_custom_through_table_and_keys(kinds_db, adapter):
+    from tests.app.kinds import Peer
+
+    ann, bob, cid = [await Peer.create(name=name) for name in ("ann", "bob", "cid")]
+    await adapter.add_links(Peer, "friends", ann.id, [bob.id, cid.id])
+    await adapter.add_links(Peer, "friends", bob.id, [ann.id])
+    assert [peer.name for peer in await ann.friends.all().order_by("id")] == ["bob", "cid"]
+    assert [peer.name for peer in await bob.friend_of.all()] == ["ann"]
+    assert await adapter.read_links(Peer, "friends", [ann.id], "target", 10) == [(bob.id, ann.id)]
+    assert await adapter.read_links(Peer, "friends", [ann.id], "owner", 10) == [(ann.id, bob.id), (ann.id, cid.id)]
+    await adapter.remove_links(Peer, "friends", ann.id, [bob.id])
+    assert [peer.name for peer in await ann.friends.all()] == ["cid"]
+    assert [peer.name for peer in await bob.friends.all()] == ["ann"]
+
+
+@pytest.mark.parametrize("name", ["books", "name", "nope"])
+async def test_link_methods_accept_only_declared_many_to_many_fields(db, adapter, name):
+    with pytest.raises(ValueError):
+        await adapter.read_links(Tag, name, [1], "owner", 10)
+    with pytest.raises(ValueError):
+        await adapter.add_links(Tag, name, 1, [1])

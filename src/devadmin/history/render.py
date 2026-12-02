@@ -1,12 +1,13 @@
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from typing import Any
 
 from devadmin.adapters.base import FieldInfo
 from devadmin.history.diff import CHANGED
-from devadmin.history.encoding import SENSITIVE, safe_text
+from devadmin.history.encoding import SENSITIVE, link_keys, safe_text
 from devadmin.history.records import ChangeRecord
 
 EMPTY = "-"
@@ -56,6 +57,8 @@ def _rows(change: Any, current_fields: list[FieldInfo], zone: tzinfo) -> list[Di
 
 def _row(name: Any, stored: Any, label_entry: Any, is_snapshot: bool, removed: bool, zone: tzinfo) -> DiffRow:
     label, kind, marked = _label(name, label_entry)
+    if kind == "m2m" and not marked and stored not in (SENSITIVE, CHANGED):
+        return _link_row(label, stored, is_snapshot, removed)
     if is_snapshot:
         if marked or (stored == SENSITIVE and kind != "json"):
             return DiffRow(label, "", "", removed, True)
@@ -66,6 +69,51 @@ def _row(name: Any, stored: Any, label_entry: Any, is_snapshot: bool, removed: b
         old, new = _display(stored.get("old"), kind, zone), _display(stored.get("new"), kind, zone)
         return DiffRow(label, old, new, removed, False)
     return DiffRow(label, EMPTY, _display(stored, kind, zone), removed, False)
+
+
+def _link_row(label: str, stored: Any, is_snapshot: bool, removed: bool) -> DiffRow:
+    if is_snapshot:
+        return DiffRow(label, links_text(stored), EMPTY, removed, False)
+    if not isinstance(stored, dict):
+        return DiffRow(label, EMPTY, links_text(stored), removed, False)
+    old, new = stored.get("old"), stored.get("new")
+    old_keys, new_keys = link_keys(old), link_keys(new)
+    if old_keys is None or new_keys is None:
+        return DiffRow(label, links_text(old), links_text(new), removed, False)
+    gone = [item for item in old if safe_text(item["pk"]) not in new_keys]
+    added = [item for item in new if safe_text(item["pk"]) not in old_keys]
+    return DiffRow(
+        label,
+        f"Removed: {links_text(gone)}" if gone else EMPTY,
+        f"Added: {links_text(added)}" if added else EMPTY,
+        removed,
+        False,
+    )
+
+
+def links_text(value: Any) -> str:
+    if isinstance(value, dict) and set(value) == {"count"} and type(value["count"]) is int:
+        count = value["count"]
+        return f"{count} link{'' if count == 1 else 's'}, too many to record"
+    if link_keys(value) is None:
+        return printable_text(_scalar(value))
+    if not value:
+        return "(none)"
+    return printable_text(", ".join(_foreign_key(item["pk"], item.get("repr")) for item in value))
+
+
+def linked_from_rows(change: ChangeRecord, label_of: Callable[[str, str], str]) -> list[DiffRow]:
+    try:
+        stored = change.changes.get("linked_from") if change.op == "delete" else None
+    except AttributeError:
+        return []
+    rows = []
+    for entry in stored if isinstance(stored, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("model"), str) or not isinstance(entry.get("field"), str):
+            continue
+        value = entry.get("rows") if "rows" in entry else {"count": entry.get("count")}
+        rows.append(DiffRow(label_of(entry["model"], entry["field"]), links_text(value), EMPTY, False, False))
+    return rows
 
 
 def _label(name: Any, entry: Any) -> tuple[str, str | None, bool]:

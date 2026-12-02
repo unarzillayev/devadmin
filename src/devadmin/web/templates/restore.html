@@ -37,7 +37,16 @@
   </tbody>
 </table>
 </div>
-{% if links_note %}<p class="notice">Many-to-many links are not recorded in the history, so they are not restored.</p>{% endif %}
+{% if link_count %}<p class="muted">{{ "1 link" if link_count == 1 else link_count ~ " links" }} of the rows to restore will be put back.</p>{% endif %}
+{% if skipped_links %}
+<section class="related">
+  <h2>Links that will not be put back</h2>
+  <div class="related-group">
+    <ul>{% for reference in skipped_links %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
+    {% endfor %}</ul>
+  </div>
+</section>
+{% endif %}
 {% if show_closure %}
 <section class="related">
   <h2>Removed with it</h2>

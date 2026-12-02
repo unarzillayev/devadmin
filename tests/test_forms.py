@@ -128,7 +128,7 @@ def test_widgets_by_type(kinds_site):
         "meta": "json",
         "author": "autocomplete",
         "publisher": "autocomplete",
-        "tags": "readonly",
+        "tags": "links",
     }
     gadget = {f.info.name: f.widget for f in form_fields(kinds_site.get("kinds.Gadget"), set(), is_new=False, view_only=False)}
     assert gadget["id"] == "text" and gadget["ratio"] == "number" and gadget["happened_at"] == "datetime-local"
@@ -185,7 +185,7 @@ def test_readonly_rules(site):
     new = {f.info.name: f.readonly for f in new_fields}
     assert existing["id"] and new["id"]
     assert existing["title"] and new["title"]
-    assert existing["tags"] and new["tags"]
+    assert not existing["tags"] and not new["tags"]
     assert not existing["isbn"] and not new["isbn"]
     for fields in (existing_fields, new_fields):
         result = parse_form(fields, {"id": "9", "title": "Posted", "tags": "1", "isbn": "x"})

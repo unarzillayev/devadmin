@@ -173,6 +173,21 @@ class Crate(Model):
     )
 
 
+class Peer(Model):
+    id = fields.IntField(primary_key=True)
+    name = fields.CharField(max_length=20, default="")
+    friends = fields.ManyToManyField(
+        "kinds.Peer",
+        related_name="friend_of",
+        through="peer_friendship",
+        forward_key="friend_ref",
+        backward_key="peer_ref",
+    )
+
+    def __str__(self) -> str:
+        return self.name or f"peer {self.id}"
+
+
 class Shade(str, Enum):
     red = "red"
 

@@ -111,6 +111,14 @@ class RelatedRows:
 
 
 @dataclass(frozen=True)
+class LinkField:
+    model_key: str
+    field: str
+    target: str
+    removed_with_ends: bool
+
+
+@dataclass(frozen=True)
 class M2MLinks:
     model_key: str
     field: str
@@ -169,6 +177,20 @@ class Adapter(Protocol):
     async def m2m_links(self, objs: list[Any]) -> list[M2MLinks]: ...
 
     async def related_choices(self, model: Any, field: str, term: str, limit: int) -> list[Choice]: ...
+
+    def link_fields(self) -> list[LinkField]: ...
+
+    async def count_links(
+        self, model: Any, field: str, keys: list[Any], side: Literal["owner", "target"]
+    ) -> dict[Any, int]: ...
+
+    async def read_links(
+        self, model: Any, field: str, keys: list[Any], side: Literal["owner", "target"], limit: int
+    ) -> list[tuple[Any, Any]]: ...
+
+    async def add_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int: ...
+
+    async def remove_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int: ...
 
     def to_dict(self, obj: Any) -> dict[str, Any]: ...
 

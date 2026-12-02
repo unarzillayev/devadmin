@@ -17,7 +17,7 @@
   {% for line in links %}<li>{{ line }}</li>
   {% endfor %}
 </ul>
-<p class="muted">Links are not recorded in the history.</p></section>{% endif %}
+<p class="muted">The links of each deleted object are recorded in its history, up to {{ link_limit }} per field, so restoring the object can put them back.</p></section>{% endif %}
 {%- endmacro %}
 {% block title %}{{ heading }}{% endblock %}
 {% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> {% if object_link %}<a href="{{ object_link }}">{{ object_repr }}</a> <span class="crumb-sep" aria-hidden="true"></span> {% endif %}<span>Delete</span>{% endblock %}

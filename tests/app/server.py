@@ -40,6 +40,13 @@ class PublisherAdmin(ModelAdmin):
 admin.state.devadmin.site.register("models.Publisher")(PublisherAdmin)
 
 
+class TagAdmin(ModelAdmin):
+    search_fields = ["=id", "name"]
+
+
+admin.state.devadmin.site.register("models.Tag")(TagAdmin)
+
+
 async def _seed() -> None:
     await Account.create(email="root@b.uz", password_hash="hash:pw", is_superuser=True)
     await Account.create(email="user@b.uz", password_hash="hash:pw")

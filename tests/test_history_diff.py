@@ -522,3 +522,76 @@ def test_rows_are_read_by_column_and_written_by_field_name(book_info):
         "writer": {"old": {"pk": 2, "repr": "Ann"}, "new": {"pk": 3, "repr": "Bob"}},
     }
     assert set(change.snapshot) == set(change.field_labels) == {"id", "title", "writer"}
+
+
+# Many-to-many links
+
+
+CLASSIC = {"pk": 1, "repr": "classic"}
+RUSSIAN = {"pk": 2, "repr": "russian"}
+DRAMA = {"pk": 3, "repr": "drama"}
+
+
+def test_a_create_records_its_links_as_that_fields_change(book_info, book_fields):
+    after = {"id": 1, "title": "T"}
+    change = build_change(
+        "create", book_info, 1, "T", None, after, book_fields, set(), {}, {}, links_after={"tags": [CLASSIC]}
+    )
+    assert change.changes["tags"] == {"old": [], "new": [CLASSIC]}
+    assert change.field_labels["tags"] == {"label": "Tags", "type": "m2m"}
+    assert "tags" not in change.snapshot
+    empty = build_change("create", book_info, 1, "T", None, after, book_fields, set(), {}, {}, links_after={"tags": []})
+    assert "tags" not in empty.changes and "tags" not in empty.field_labels
+
+
+def test_an_update_records_old_and_new_sets_only_when_they_differ(book_info, book_fields):
+    row = {"id": 1, "title": "T"}
+    same = build_change(
+        "update", book_info, 1, "T", row, dict(row), book_fields, set(), {}, {},
+        links_before={"tags": [CLASSIC, RUSSIAN]}, links_after={"tags": [RUSSIAN, {"pk": 1, "repr": "renamed"}]},
+    )
+    assert same is None
+    changed = build_change(
+        "update", book_info, 1, "T", row, dict(row), book_fields, set(), {}, {},
+        links_before={"tags": [CLASSIC, RUSSIAN]}, links_after={"tags": [RUSSIAN, DRAMA]},
+    )
+    assert changed.changes == {"tags": {"old": [CLASSIC, RUSSIAN], "new": [RUSSIAN, DRAMA]}}
+    assert changed.field_labels["tags"] == {"label": "Tags", "type": "m2m"}
+
+
+def test_a_delete_stores_its_links_in_the_snapshot_and_the_links_to_it_in_changes(book_info, book_fields):
+    before = {"id": 1, "title": "T"}
+    linked_from = [{"model": "models.Review", "field": "books", "rows": [{"pk": 7, "repr": "R"}]}]
+    change = build_change(
+        "delete", book_info, 1, "T", before, None, book_fields, set(), {}, {},
+        links_before={"tags": [CLASSIC]}, linked_from=linked_from,
+    )
+    assert change.snapshot["tags"] == [CLASSIC]
+    assert change.changes == {"linked_from": linked_from}
+    assert change.field_labels["tags"] == {"label": "Tags", "type": "m2m"}
+    plain = build_change("delete", book_info, 1, "T", before, None, book_fields, set(), {}, {})
+    assert plain.changes == {} and "tags" not in plain.snapshot
+
+
+def test_sensitive_links_store_no_keys(book_info, book_fields):
+    before = {"id": 1, "title": "T"}
+    deleted = build_change(
+        "delete", book_info, 1, "T", before, None, book_fields, {"tags"}, {}, {}, links_before={"tags": [CLASSIC]}
+    )
+    assert deleted.snapshot["tags"] == {"sensitive": True}
+    assert deleted.field_labels["tags"] == {"label": "Tags", "type": "m2m", "sensitive": True}
+    updated = build_change(
+        "update", book_info, 1, "T", before, dict(before), book_fields, {"tags"}, {}, {},
+        links_before={"tags": []}, links_after={"tags": [CLASSIC]},
+    )
+    assert updated is None
+
+
+def test_encode_links_sorts_by_key_and_drops_repeats():
+    from devadmin.history.encoding import encode_links
+
+    assert encode_links([(10, "b"), (9, "a"), (10, "again"), ("x", None)]) == [
+        {"pk": 9, "repr": "a"}, {"pk": 10, "repr": "b"}, {"pk": "x", "repr": None}
+    ]
+    uuid = UUID("12345678-1234-5678-1234-567812345678")
+    assert encode_links([(uuid, "u")]) == [{"pk": str(uuid), "repr": "u"}]

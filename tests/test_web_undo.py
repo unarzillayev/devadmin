@@ -316,7 +316,7 @@ async def test_restore_creates_the_row_again_with_its_key(logged_in, book, adapt
     text = _text(page)
     assert f"Id {book.id} The original key." in text and "Title Old" in text and "Isbn 1" in text
     assert "No other rows were changed by that action." in text
-    assert "Many-to-many links are not recorded in the history, so they are not restored." in text
+    assert "Tags (none)" in text and "not recorded" not in text
     response = await post_form(logged_in, path, {})
     assert response.status_code == 303 and response.headers["location"] == f"{BOOK}/{book.id}/"
     restored = await Book.get(id=book.id)
@@ -1604,3 +1604,202 @@ async def test_the_sequence_refusal_names_the_privilege_only_when_it_is_the_caus
     with pytest.raises(RejectedValue) as other:
         await queries._advance_key_sequence(model(Refusal("the server went away", "08006")), 5)
     assert "privilege" not in str(other.value) and "(the server went away)" in str(other.value)
+
+
+# Many-to-many links
+
+
+from tests.app.models import Tag  # noqa: E402
+
+
+async def _set_tags(client, book, tags):
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", *[str(t.id) for t in tags]]})
+    assert response.status_code == 303, response.text
+
+
+async def _tag_names(book) -> list[str]:
+    return sorted(tag.name for tag in await (await Book.get(id=book.id)).tags.all())
+
+
+class _ScopedTags(ModelAdmin):
+    def get_queryset_filters(self, request):
+        return [Filter("name", "istartswith", "v")]
+
+
+class _ReadOnlyTagsBookAdmin(BookAdmin):
+    readonly_fields = ["tags"]
+
+
+async def test_reverting_a_link_change_puts_the_old_set_back(logged_in, book, adapter):
+    classic, russian, drama = [await Tag.create(name=name) for name in ("classic", "russian", "drama")]
+    await book.tags.add(classic, russian)
+    await _set_tags(logged_in, book, [russian, drama])
+    changed = await _latest(adapter)
+    path = _undo(BOOK, book.id, changed.action_id, "revert")
+    page = await logged_in.get(path)
+    text = _text(page)
+    assert f"Tags russian (#{russian.id}), drama (#{drama.id}) classic (#{classic.id}), russian (#{russian.id}) Will be written." in text
+    response = await post_form(logged_in, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == ["classic", "russian"]
+    reverted = await _latest(adapter)
+    assert reverted.meta["revert"]["action"] == changed.action_id
+    assert [item["repr"] for item in reverted.changes[0].changes["tags"]["new"]] == ["classic", "russian"]
+    again = await logged_in.get(path)
+    assert "It already has this value." in _text(again) and "Yes, revert" not in _text(again)
+
+
+async def test_a_vanished_target_is_skipped_and_listed_without_blocking_the_revert(logged_in, book, adapter):
+    classic, russian = await Tag.create(name="classic"), await Tag.create(name="russian")
+    await book.tags.add(classic, russian)
+    await _set_tags(logged_in, book, [])
+    changed = await _latest(adapter)
+    gone = classic.id
+    await classic.delete()
+    path = _undo(BOOK, book.id, changed.action_id, "revert")
+    text = _text(await logged_in.get(path))
+    assert f"Will be written. Skipped, because the row no longer exists or you cannot choose it: #{gone}." in text
+    response = await post_form(logged_in, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == ["russian"]
+
+
+async def test_a_link_revert_keeps_hidden_links_and_skips_rows_outside_the_scope(make_logged_in, book, adapter):
+    visible, secret, other = [await Tag.create(name=name) for name in ("visible", "secret", "vintage")]
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await book.tags.add(visible, secret)
+    await _set_tags(writer, book, [other])
+    changed = await _latest(adapter)
+    await book.tags.add(secret)
+    scoped = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": _ScopedTags})
+    path = _undo(BOOK, book.id, changed.action_id, "revert")
+    text = _text(await scoped.get(path))
+    assert "secret" not in text and f"#{secret.id}" in text
+    response = await post_form(scoped, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == ["secret", "visible"]
+
+
+async def test_a_link_field_the_form_does_not_write_is_not_reverted(make_logged_in, book, adapter):
+    (classic,) = [await Tag.create(name="classic")]
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await _set_tags(writer, book, [classic])
+    changed = await _latest(adapter)
+    locked = make_logged_in(overrides={"models.Book": _ReadOnlyTagsBookAdmin})
+    text = _text(await locked.get(_undo(BOOK, book.id, changed.action_id, "revert")))
+    assert "Read-only here: the change form does not write it." in text and "Yes, revert" not in text
+
+
+async def test_a_restored_object_gets_its_links_back(logged_in, book, adapter):
+    classic, russian = await Tag.create(name="classic"), await Tag.create(name="russian")
+    await book.tags.add(classic, russian)
+    await _delete(logged_in, BOOK, book.id)
+    deleted = await _latest(adapter)
+    path = _undo(BOOK, book.id, deleted.action_id, "restore")
+    text = _text(await logged_in.get(path))
+    assert f"Tags classic (#{classic.id}), russian (#{russian.id}) Links are put back" in text
+    assert "2 links of the rows to restore will be put back." in text
+    response = await post_form(logged_in, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == ["classic", "russian"]
+    created = await _latest(adapter)
+    assert [item["repr"] for item in created.changes[0].changes["tags"]["new"]] == ["classic", "russian"]
+
+
+async def test_a_missing_or_unchoosable_end_is_skipped_and_listed(make_logged_in, book, adapter):
+    visible, secret, gone = [await Tag.create(name=name) for name in ("visible", "secret", "vanished")]
+    await book.tags.add(visible, secret, gone)
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await _delete(writer, BOOK, book.id)
+    deleted = await _latest(adapter)
+    gone_id = gone.id
+    await gone.delete()
+    scoped = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": _ScopedTags})
+    path = _undo(BOOK, book.id, deleted.action_id, "restore")
+    text = _text(await scoped.get(path))
+    assert "Links that will not be put back" in text
+    assert f"#{secret.id}, #{gone_id} (Left out: that row no longer exists or you cannot choose it.)" in text
+    assert "secret" not in text
+    response = await post_form(scoped, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == ["visible"]
+
+
+async def test_links_are_not_put_back_where_the_form_does_not_let_the_viewer_edit_them(make_logged_in, book, adapter):
+    (classic,) = [await Tag.create(name="classic")]
+    await book.tags.add(classic)
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await _delete(writer, BOOK, book.id)
+    deleted = await _latest(adapter)
+    locked = make_logged_in(overrides={"models.Book": _ReadOnlyTagsBookAdmin})
+    path = _undo(BOOK, book.id, deleted.action_id, "restore")
+    assert "Left out: the form does not let you edit this field." in _text(await locked.get(path))
+    response = await post_form(locked, path, {})
+    assert response.status_code == 303 and await _tag_names(book) == []
+
+
+async def test_rows_restored_with_an_object_get_their_links_back(logged_in, books, adapter):
+    author = await books[0].author
+    await _delete(logged_in, AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    response = await post_form(logged_in, _undo(AUTHOR, author.id, deleted.action_id, "restore"), {"_related": "1"})
+    assert response.status_code == 303
+    assert await _tag_names(books[0]) == ["classic", "russian"]
+    created = await _latest(adapter)
+    war = next(c for c in created.changes if (c.model_key, c.object_pk) == ("models.Book", str(books[0].id)))
+    assert [item["repr"] for item in war.changes["tags"]["new"]] == ["classic", "russian"]
+
+
+async def test_restoring_a_deleted_tag_puts_back_the_links_to_it_and_records_them_on_the_owner(logged_in, books, adapter):
+    classic = await Tag.get(name="classic")
+    await _delete(logged_in, "/dev-admin/m/models.Tag", classic.id)
+    deleted = await _latest(adapter)
+    assert await _tag_names(books[0]) == ["russian"]
+    path = _undo("/dev-admin/m/models.Tag", classic.id, deleted.action_id, "restore")
+    response = await post_form(logged_in, path, {})
+    assert response.status_code == 303
+    assert await _tag_names(books[0]) == ["classic", "russian"] and await _tag_names(books[2]) == ["classic"]
+    created = await _latest(adapter)
+    updates = {change.object_pk: change for change in created.changes if change.op == "update"}
+    assert set(updates) == {str(books[0].id), str(books[2].id)}
+    assert updates[str(books[2].id)].changes["tags"] == {"old": [], "new": [{"pk": classic.id, "repr": "classic"}]}
+
+
+class _ReadOnlyBookAdmin(BookAdmin):
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+async def test_links_to_a_restored_tag_need_change_permission_on_the_owner(make_logged_in, books, adapter):
+    classic = await Tag.get(name="classic")
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    await _delete(writer, "/dev-admin/m/models.Tag", classic.id)
+    deleted = await _latest(adapter)
+    limited = make_logged_in(overrides={"models.Book": _ReadOnlyBookAdmin})
+    path = _undo("/dev-admin/m/models.Tag", classic.id, deleted.action_id, "restore")
+    text = _text(await limited.get(path))
+    assert f"#{books[0].id}, #{books[2].id} (Left out: that row no longer exists or you may not change it.)" in text
+    response = await post_form(limited, path, {})
+    assert response.status_code == 303 and await _tag_names(books[0]) == ["russian"]
+
+
+async def test_an_entry_without_link_data_says_links_were_not_recorded(logged_in, book, adapter):
+    snapshot = {"id": book.id, "title": "Old", "isbn": "1", "price": "1", "status": {"value": "draft", "label": "draft"},
+                "published_on": None, "meta": None, "author": {"pk": book.author_id, "repr": "Leo Tolstoy"}, "publisher": None}
+    change = ChangeRecord("models.Book", str(book.id), "Old", "delete", {}, snapshot, {})
+    action_id = await _insert(adapter, [change], kind="delete")
+    await Book.filter(id=book.id).delete()
+    text = _text(await logged_in.get(_undo(BOOK, book.id, action_id, "restore")))
+    assert "Tags - Links were not recorded for this entry, so they are not restored." in text
+    response = await post_form(logged_in, _undo(BOOK, book.id, action_id, "restore"), {})
+    assert response.status_code == 303 and await _tag_names(book) == []
+
+
+async def test_a_restored_peer_gets_links_back_on_both_sides(make_kinds_logged_in, adapter):
+    from tests.app.kinds import Peer
+
+    client = make_kinds_logged_in()
+    ann, bob = await Peer.create(name="ann"), await Peer.create(name="bob")
+    await ann.friends.add(bob, ann)
+    await bob.friends.add(ann)
+    await _delete(client, "/dev-admin/m/kinds.Peer", ann.id)
+    deleted = await _latest(adapter)
+    response = await post_form(client, _undo("/dev-admin/m/kinds.Peer", ann.id, deleted.action_id, "restore"), {})
+    assert response.status_code == 303
+    assert sorted(peer.name for peer in await ann.friends.all()) == ["ann", "bob"]
+    assert [peer.name for peer in await bob.friends.all()] == ["ann"]

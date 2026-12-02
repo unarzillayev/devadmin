@@ -1116,3 +1116,64 @@ async def test_the_default_zone_is_named_utc(logged_in, book):
     page = await logged_in.get(f"{BOOK}/{book.id}/history")
     assert entries_of(page)[0]["datetime"].endswith("+00:00")
     assert '<p class="zone-note">Date-times are in UTC.</p>' in page.text
+
+
+# Many-to-many links
+
+
+from devadmin.adapters.base import Filter  # noqa: E402
+from tests.app.models import Tag  # noqa: E402
+
+
+class _ScopedTags(ModelAdmin):
+    def get_queryset_filters(self, request):
+        return [Filter("name", "istartswith", "v")]
+
+
+class _HiddenTags(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+async def _edit_tags(client, book, keys):
+    return await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", *map(str, keys)]})
+
+
+async def test_the_history_page_shows_links_removed_and_added(logged_in, book):
+    classic, russian, drama = [await Tag.create(name=name) for name in ("classic", "russian", "drama")]
+    await book.tags.add(classic, russian)
+    assert (await _edit_tags(logged_in, book, [russian.id, drama.id])).status_code == 303
+    text = unescape((await logged_in.get(f"{BOOK}/{book.id}/history")).text)
+    assert f"Removed: classic (#{classic.id})" in text and f"Added: drama (#{drama.id})" in text
+    assert "russian" not in text
+
+
+async def test_link_names_are_redacted_for_rows_and_models_the_viewer_cannot_see(make_logged_in, book):
+    visible, secret = await Tag.create(name="visible"), await Tag.create(name="secret")
+    writer = make_logged_in(overrides={"models.Book": BookAdmin})
+    assert (await _edit_tags(writer, book, [visible.id, secret.id])).status_code == 303
+    scoped = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": _ScopedTags})
+    text = unescape((await scoped.get(f"{BOOK}/{book.id}/history")).text)
+    assert f"visible (#{visible.id})" in text and f"#{secret.id}" in text and "secret" not in text
+    hidden = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": _HiddenTags})
+    text = unescape((await hidden.get(f"{BOOK}/{book.id}/history")).text)
+    assert "visible" not in text and "secret" not in text
+    assert f"Added: #{visible.id}, #{secret.id}" in text
+    full = unescape((await writer.get(f"{BOOK}/{book.id}/history")).text)
+    assert f"Added: visible (#{visible.id}), secret (#{secret.id})" in full
+
+
+async def test_entries_written_without_link_data_render_as_before(logged_in, book, adapter):
+    action = ActionRecord(actor_id=None, actor_repr="system", kind="update", summary="", source="panel", ip=None, meta={})
+    change = ChangeRecord(
+        model_key="models.Book",
+        object_pk=str(book.id),
+        object_repr="Old",
+        op="update",
+        changes={"title": {"old": "Older", "new": "Old"}},
+        snapshot={"title": "Old"},
+        field_labels={"title": {"label": "Title", "type": "str"}},
+    )
+    await adapter.history.insert(action, [change])
+    text = (await logged_in.get(f"{BOOK}/{book.id}/history")).text
+    assert "Older" in text and "Tags" not in text.split("<main", 1)[1].split("</main>", 1)[0]

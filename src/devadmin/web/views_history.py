@@ -13,8 +13,9 @@ from devadmin.core.binding import BoundAdmin
 from devadmin.core.listing import BadRequest, minute_text, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
 from devadmin.history.records import ChangeRecord, HistoryEntry
-from devadmin.history.render import DiffRow, printable_line, render_change
+from devadmin.history.render import DiffRow, linked_from_rows, printable_line, render_change
 from devadmin.web.deps import ctx_of, get_admin, parse_key, render, url
+from devadmin.web.links import LinkNames, object_dependent
 
 logger = logging.getLogger("devadmin")
 
@@ -178,11 +179,14 @@ def _change_view(
     change: ChangeRecord,
     admin: BoundAdmin,
     zone: tzinfo,
+    names: LinkNames,
     undo: tuple[str, str | None] = ("", None),
 ) -> ChangeView:
     op = printable_line(change.op)
     note = f"This object was {_PAST.get(change.op, op)} by this action." if change.op != entry.kind else ""
-    rows = [_row_view(row) for row in render_change(change, admin.fields, zone)]
+    shown = names.redact(change, {info.name: info for info in admin.fields})
+    rendered = render_change(shown, admin.fields, zone) + linked_from_rows(shown, names.source_label)
+    rows = [_row_view(row) for row in rendered]
     return ChangeView(op, note, rows, undo[0], undo[1])
 
 
@@ -230,13 +234,8 @@ async def _load(request: Request, admin: BoundAdmin, pk: Any) -> tuple[str, Any 
     return (LOADED, rows[0]) if rows else (GONE, None)
 
 
-def _overrides(admin: BoundAdmin, name: str) -> bool:
-    options = admin.options
-    return getattr(type(options), name) is not getattr(ModelAdmin, name) or name in vars(options)
-
-
 def _object_dependent_view(admin: BoundAdmin) -> bool:
-    return _overrides(admin, "has_view_permission") or _overrides(admin, "get_queryset_filters")
+    return object_dependent(admin)
 
 
 def _may_see(request: Request, admin: BoundAdmin, obj: Any) -> bool:
@@ -279,10 +278,15 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     revert = state == LOADED and admin.options.has_change_permission(request, obj)
     restore = state == GONE and may_restore(request, admin)
     shown = {entry.action_id for entry in entries}
+    names = LinkNames(request)
+    by_name = {info.name: info for info in admin.fields}
+    await names.prepare([(change, by_name) for entry in entries for change in entry.changes])
     views = []
     for entry in entries:
         changes = [
-            _change_view(entry, change, admin, zone, _undo_link(request, entry, change, key, pk, revert, restore))
+            _change_view(
+                entry, change, admin, zone, names, _undo_link(request, entry, change, key, pk, revert, restore)
+            )
             for change in entry.changes
         ]
         undo = undo_reference(entry)

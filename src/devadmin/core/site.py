@@ -24,6 +24,15 @@ MAX_EXPORT_ROWS = 1_000_000
 
 _registry: list[tuple[str, Any]] = []
 
+_ADAPTER_METHODS = {
+    "query_keys": "model, query, limit",
+    "link_fields": "",
+    "count_links": "model, field, keys, side",
+    "read_links": "model, field, keys, side, limit",
+    "add_links": "model, field, pk, targets",
+    "remove_links": "model, field, pk, targets",
+}
+
 
 def _registration_identity(key: str, cls: Any) -> tuple[str, str | None, str | None]:
     return key, getattr(cls, "__module__", None), getattr(cls, "__qualname__", None)
@@ -284,8 +293,9 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
                 errors.append(
                     f"AdminConfig.{option}: must be a {expected} field, {config.user_model}.{name} is {field.type}"
                 )
-    if not callable(getattr(config.adapter, "query_keys", None)):
-        errors.append("AdminConfig.adapter: must provide query_keys(model, query, limit)")
+    for method, signature in _ADAPTER_METHODS.items():
+        if not callable(getattr(config.adapter, method, None)):
+            errors.append(f"AdminConfig.adapter: must provide {method}({signature})")
     if not isinstance(config.secret_key, str) or len(config.secret_key) < 16:
         errors.append("AdminConfig.secret_key: must be a string of at least 16 characters")
     for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows", "max_export_rows"):

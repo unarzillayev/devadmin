@@ -309,6 +309,7 @@ async def test_delete_history_content(logged_in, author_with_books_and_reviews, 
         "meta": None,
         "author": {"pk": author.id, "repr": "Reviewed"},
         "publisher": None,
+        "tags": [],
     }
     review_change = next(c for c in entry.changes if c.model_key == "models.Review" and c.snapshot["body"] == "Great")
     assert review_change.op == "update"
@@ -1101,11 +1102,15 @@ async def test_deleting_a_linked_tag_lists_its_links(logged_in, books, adapter):
     classic = await Tag.get(name="classic")
     page = await logged_in.get(f"/dev-admin/m/models.Tag/{classic.id}/delete")
     assert "2 links between Books and Tags will be removed" in page.text
-    assert "Links are not recorded in the history." in page.text
+    assert "The links of each deleted object are recorded in its history, up to 500 per field" in page.text
     assert "No other rows are affected." not in page.text and "Yes, delete" in page.text
     response = await post_form(logged_in, f"/dev-admin/m/models.Tag/{classic.id}/delete", {})
     assert await _flash(logged_in, response) == 'Tag "classic" was deleted.'
-    assert [(c.model_key, c.op) for c in await _changes(adapter)] == [("models.Tag", "delete")]
+    changes = await _changes(adapter)
+    assert [(c.model_key, c.op) for c in changes] == [("models.Tag", "delete")]
+    assert changes[0].changes == {"linked_from": [{"model": "models.Book", "field": "tags", "rows": [
+        {"pk": books[0].id, "repr": "War and Peace"}, {"pk": books[2].id, "repr": "Crime and Punishment"},
+    ]}]}
     assert not await Tag.filter(id=classic.id).exists()
     assert await _link_rows(classic.id) == 0
     assert [tag.name for tag in await books[0].tags.all()] == ["russian"]
@@ -1402,3 +1407,92 @@ async def test_a_deleted_blocking_row_lends_its_display_text_to_other_snapshots(
 async def test_the_default_delete_flash_is_unchanged(logged_in, author_with_books_and_reviews):
     response = await post_form(logged_in, f"{AUTHOR}/{author_with_books_and_reviews.id}/delete", {})
     assert await _flash(logged_in, response) == 'Author "Reviewed" was deleted, and 5 related rows.'
+
+
+# Links recorded by a delete
+
+
+class HardDeleteBookAdmin(BookAdmin):
+    async def delete_model(self, request, obj):
+        await Book.filter(id=obj.id).delete()
+
+
+async def test_a_delete_records_the_links_of_the_object_and_of_its_cascaded_rows(logged_in, books, adapter):
+    classic, russian = await Tag.get(name="classic"), await Tag.get(name="russian")
+    author = await books[0].author
+    response = await post_form(logged_in, f"/dev-admin/m/models.Author/{author.id}/delete", {})
+    assert response.status_code == 303
+    changes = {(change.model_key, change.object_pk): change for change in await _changes(adapter)}
+    war = changes[("models.Book", str(books[0].id))]
+    assert war.snapshot["tags"] == [{"pk": classic.id, "repr": "classic"}, {"pk": russian.id, "repr": "russian"}]
+    assert war.field_labels["tags"] == {"label": "Tags", "type": "m2m"}
+    assert changes[("models.Book", str(books[1].id))].snapshot["tags"] == []
+    assert "tags" not in changes[("models.Author", str(author.id))].snapshot
+
+
+async def test_a_delete_selected_of_tags_records_the_links_to_each_tag(logged_in, books, adapter):
+    tags = [await Tag.get(name=name) for name in ("classic", "russian")]
+    response = await post_form(
+        logged_in,
+        "/dev-admin/m/models.Tag/action",
+        {"action": "delete_selected", "selected": [str(tag.id) for tag in tags], "confirmed": "1"},
+    )
+    assert response.status_code == 303
+    changes = {change.object_pk: change for change in await _changes(adapter)}
+    assert changes[str(tags[0].id)].changes["linked_from"] == [{"model": "models.Book", "field": "tags", "rows": [
+        {"pk": books[0].id, "repr": "War and Peace"}, {"pk": books[2].id, "repr": "Crime and Punishment"},
+    ]}]
+    assert changes[str(tags[1].id)].changes["linked_from"] == [
+        {"model": "models.Book", "field": "tags", "rows": [{"pk": books[0].id, "repr": "War and Peace"}]}
+    ]
+
+
+async def test_an_overridden_delete_model_records_the_links_of_the_rows_it_removed(make_logged_in, books, adapter):
+    client = make_logged_in(overrides={"models.Book": HardDeleteBookAdmin})
+    response = await post_form(client, f"/dev-admin/m/models.Book/{books[0].id}/delete", {})
+    assert response.status_code == 303
+    [change] = await _changes(adapter)
+    assert [item["repr"] for item in change.snapshot["tags"]] == ["classic", "russian"]
+
+
+async def test_links_beyond_the_bound_are_recorded_as_a_count(logged_in, books, adapter, monkeypatch):
+    import devadmin.web.links
+
+    monkeypatch.setattr(devadmin.web.links, "MAX_LINKS", 1)
+    classic = await Tag.get(name="classic")
+    await post_form(logged_in, f"/dev-admin/m/models.Book/{books[0].id}/delete", {})
+    [change] = await _changes(adapter)
+    assert change.snapshot["tags"] == {"count": 2}
+    await post_form(logged_in, f"/dev-admin/m/models.Tag/{classic.id}/delete", {})
+    [tag_change] = await _changes(adapter)
+    assert tag_change.changes["linked_from"] == [
+        {"model": "models.Book", "field": "tags", "rows": [{"pk": books[2].id, "repr": "Crime and Punishment"}]}
+    ]
+
+
+async def test_sensitive_links_are_marked_and_not_stored(make_logged_in, books, adapter):
+    client = make_logged_in(sensitive_patterns=("password", "secret", "token", "hash", "tags"))
+    classic = await Tag.get(name="classic")
+    await post_form(client, f"/dev-admin/m/models.Book/{books[0].id}/delete", {})
+    [change] = await _changes(adapter)
+    assert change.snapshot["tags"] == {"sensitive": True}
+    await post_form(client, f"/dev-admin/m/models.Tag/{classic.id}/delete", {})
+    [tag_change] = await _changes(adapter)
+    assert "linked_from" not in tag_change.changes
+
+
+async def test_self_referential_links_are_recorded_on_both_sides(make_kinds_logged_in, adapter):
+    from tests.app.kinds import Peer
+
+    client = make_kinds_logged_in()
+    ann, bob = await Peer.create(name="ann"), await Peer.create(name="bob")
+    await ann.friends.add(bob)
+    await bob.friends.add(ann)
+    response = await post_form(client, f"/dev-admin/m/kinds.Peer/{ann.id}/delete", {})
+    assert response.status_code == 303
+    [change] = await _changes(adapter)
+    assert change.snapshot["friends"] == [{"pk": bob.id, "repr": "bob"}]
+    assert change.changes["linked_from"] == [
+        {"model": "kinds.Peer", "field": "friends", "rows": [{"pk": bob.id, "repr": "bob"}]}
+    ]
+    assert await bob.friends.all() == []

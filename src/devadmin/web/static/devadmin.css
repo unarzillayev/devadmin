@@ -1027,6 +1027,41 @@ input[type="checkbox"] {
   font-size: 0.9em;
 }
 
+.field .control.links {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.link-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  max-height: 18rem;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.link-list:empty {
+  display: none;
+}
+
+.link-list .check {
+  font-weight: 400;
+}
+
+.link-hidden {
+  font-family: var(--mono);
+  font-size: 0.93em;
+}
+
+.link-note {
+  display: block;
+  margin: 0.25rem 0 0;
+}
+
 .notice {
   max-width: 62rem;
   padding: 0.6rem 0.9rem;

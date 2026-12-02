@@ -19,6 +19,7 @@ from devadmin.adapters.base import (
     RelatedRows,
 )
 from devadmin.core.binding import ActionSpec, BoundAdmin
+from devadmin.core.links import MAX_LINKS
 from devadmin.core.listing import BadRequest, build_query, parse_list_params, scoped_rows
 from devadmin.core.options import ModelAdmin
 from devadmin.history.diff import build_change
@@ -35,6 +36,7 @@ from devadmin.web.deps import (
     short_repr,
     url,
 )
+from devadmin.web.links import DeletedLinks, deleted_links
 from devadmin.web.views_list import DELETE_SELECTED, ActionChoice, available_actions, list_response, permitted
 
 logger = logging.getLogger("devadmin")
@@ -266,6 +268,18 @@ class _Deletion:
         self.request = request
         self.models = _Models(ctx)
         self.adapter = ctx.adapter
+        self.captured = DeletedLinks()
+
+    async def capture_links(self, befores: list["_Before"], rows: list[RelatedRow]) -> None:
+        keys: dict[str, list[Any]] = {self.admin.info.key: [before.pk for before in befores]}
+        for row in rows:
+            keys.setdefault(row.model_key, []).append(row.pk)
+        self.captured = await deleted_links(self.ctx, {key: list(dict.fromkeys(pks)) for key, pks in keys.items()})
+
+    async def record_delete(self, act: Any, info: ModelInfo, pk: Any, repr: str, raw: dict, fk_reprs: dict) -> None:
+        await act.record_delete(
+            info, pk, repr, raw, fk_reprs, links=self.captured.of(info.key, pk), linked_from=self.captured.to(info.key, pk)
+        )
 
     async def plan(self, objs: list[Any], links_for_confirmation: bool = True) -> DeletePlan:
         related = await self.adapter.collect_related(objs, limit=self.ctx.config.max_cascade_rows)
@@ -333,15 +347,16 @@ class _Deletion:
         if _custom_delete(self.admin):
             return await self.observed_call(objs, related, in_transaction=True)
         befores = await self.befores(objs)
+        await self.capture_links(befores, related.cascaded)
         for before in befores:
             await self.remove(before.obj, len(befores))
         known = self.known(befores, related)
         async with self.action(befores) as act:
             for before in befores:
-                await act.record_delete(self.admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
+                await self.record_delete(act, self.admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
             for row in related.cascaded:
                 info = self.models.info(row.model_key)
-                await act.record_delete(info, row.pk, row.repr, row.raw, known.of(row.model_key, row.raw))
+                await self.record_delete(act, info, row.pk, row.repr, row.raw, known.of(row.model_key, row.raw))
             unlinked = await self.observe(act, related.nulled, known)
         message = _deleted_message(self.admin, befores, len(related.cascaded) + unlinked)
         return DeleteOutcome(len(befores), None, None, message=message)
@@ -366,7 +381,7 @@ class _Deletion:
             for row in group:
                 now = current.get(row.pk)
                 if now is None:
-                    await act.record_delete(self.models.info(key), row.pk, row.repr, row.raw, known.of(key, row.raw))
+                    await self.record_delete(act, self.models.info(key), row.pk, row.repr, row.raw, known.of(key, row.raw))
                     recorded += 1
                 elif self.models.differs(key, row.raw, self.adapter.to_dict(now)):
                     await act.record_update(now, before=row.raw, fk_reprs_before=known.of(key, row.raw))
@@ -382,6 +397,7 @@ class _Deletion:
 
     async def observed_call(self, objs: list[Any], related: RelatedRows, in_transaction: bool) -> DeleteOutcome:
         befores = await self.befores(objs)
+        await self.capture_links(befores, related.cascaded + related.nulled + related.blocking)
         for before in befores:
             try:
                 await self.admin.options.delete_model(self.request, before.obj)
@@ -430,7 +446,7 @@ class _Deletion:
             for before in befores:
                 now = current.get(before.pk)
                 if now is None:
-                    await act.record_delete(self.admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
+                    await self.record_delete(act, self.admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
                     gone += 1
                 elif self.models.differs(key, before.snapshot, self.adapter.to_dict(now)):
                     await act.record_update(now, before=before.snapshot)
@@ -594,6 +610,7 @@ class _Target:
             blocking_at_least=len(blocking) >= BLOCKING_CAP,
             custom_delete=_custom_delete(admin),
             links=_link_lines(models, links),
+            link_limit=MAX_LINKS,
             totals=totals,
             limit=ctx.config.max_cascade_rows,
             refusal=outcome.refused if outcome is not None else "",

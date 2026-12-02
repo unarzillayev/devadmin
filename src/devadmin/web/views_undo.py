@@ -12,13 +12,25 @@ from starlette.responses import RedirectResponse, Response
 from devadmin.adapters.base import FieldInfo, FieldType, Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
 from devadmin.core.forms import UNREADABLE, form_fields, same_value, stored_value
+from devadmin.core.links import MAX_LINKS, OVER_LIMIT, key_text, plan_links, target_key
 from devadmin.core.listing import scoped_rows
+from devadmin.core.values import parse_scalar
 from devadmin.core.undo import InsertPlan, Pending, insert_order
 from devadmin.history.diff import CHANGED
 from devadmin.history.encoding import SENSITIVE, encode_value, safe_text
 from devadmin.history.records import ChangeRecord, HistoryEntry
-from devadmin.history.render import display_value, printable_line
+from devadmin.history.render import display_value, links_text, printable_line
 from devadmin.web import views_form
+from devadmin.web.links import (
+    LazySchema,
+    LinkChange,
+    LinkNames,
+    LinkState,
+    choosable,
+    link_sets,
+    load_states,
+    viewable,
+)
 from devadmin.web.deps import (
     Ctx,
     client_address,
@@ -54,6 +66,14 @@ PUT_BACK = "Will be put back."
 PUT_BACK_DIRECTLY = "Will be put back, although the form of that model does not let you edit this field."
 GONE_SINCE = "Skipped: that row no longer exists."
 SET_SINCE = "Skipped: it has been set again since."
+LINK_SKIPPED = " Skipped, because the row no longer exists or you cannot choose it: {keys}."
+NOT_CHOOSABLE_REASON = "You cannot choose rows of the model it links to."
+LINKS_PUT_BACK = "Links are put back where the other row exists and you may choose it."
+LINKS_NOT_RECORDED = "Links were not recorded for this entry, so they are not restored."
+LINKS_SENSITIVE = "Sensitive, so its links were not stored."
+LINKS_COUNTED = "Too many links to record, so only their number was stored; they are not restored."
+LINKS_REMOVED_FIELD = "This field no longer exists; its links are not restored."
+EMPTY_VALUE = "-"
 _SKIPPED_KINDS = frozenset({FieldType.M2M})
 _UNCHECKED_UNIQUE = frozenset({FieldType.JSON, FieldType.M2M, FieldType.UNSUPPORTED})
 
@@ -134,6 +154,23 @@ class _Row:
     data: dict[str, Any] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
     values: list["ValueRow"] = field(default_factory=list)
+    links: dict[str, list[Any]] = field(default_factory=dict)
+    linked_from: list[tuple[str, str, list[str]]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _LinkWrite:
+    model: str
+    field: str
+    owner: Any
+    target: Any
+
+
+@dataclass
+class _LinkPlan:
+    writes: list[_LinkWrite] = field(default_factory=list)
+    skipped: list["ReferenceView"] = field(default_factory=list)
+    left_out: int = 0
 
 
 async def _found(ctx: Ctx, models: _Models, key: str, name: str, values: list[Any]) -> list[tuple[Any, Any]] | None:
@@ -207,6 +244,7 @@ class _RevertPlan:
     rows: list[RevertRow]
     data: dict[str, Any]
     errors: dict[str, str]
+    links: dict[str, LinkChange] = field(default_factory=dict)
 
 
 def _stored_names(change: ChangeRecord, position: dict[str, int]) -> list[str]:
@@ -216,17 +254,88 @@ def _stored_names(change: ChangeRecord, position: dict[str, int]) -> list[str]:
     return present + [name for name in names if name not in position]
 
 
+def _is_link(change: ChangeRecord, name: str, info: FieldInfo | None) -> bool:
+    if info is not None:
+        return info.type is FieldType.M2M
+    return _label_entry(change, name).get("type") == FieldType.M2M.value
+
+
+def _stored_link_keys(state: LinkState, value: Any) -> tuple[list[Any], list[str]] | None:
+    if not isinstance(value, list):
+        return None
+    keys, unreadable = [], []
+    for item in value:
+        if not isinstance(item, dict) or "pk" not in item:
+            return None
+        text = safe_text(item["pk"])
+        try:
+            keys.append(parse_scalar(state.key, text))
+        except ValueError:
+            unreadable.append(text)
+    return keys, unreadable
+
+
+def _current_links(state: LinkState) -> str:
+    if not state.current:
+        return "(none)"
+    texts = []
+    for key in state.current:
+        text = key_text(key)
+        name = state.names.get(text)
+        texts.append(f"#{text}" if name is None else f"{name} (#{text})")
+    return printable_line(", ".join(texts))
+
+
+@dataclass
+class _LinkRevert:
+    reason: str | None = None
+    error: str | None = None
+    change: LinkChange | None = None
+    skipped: list[str] = field(default_factory=list)
+    current: str = ""
+
+
+async def _revert_links(request: Request, state: LinkState, entry: Any) -> _LinkRevert:
+    result = _LinkRevert(current=_current_links(state))
+    if not state.editable:
+        result.reason = state.blocked or NOT_CHOOSABLE_REASON
+        return result
+    parsed = _stored_link_keys(state, entry.get("old") if isinstance(entry, dict) else None)
+    if parsed is None:
+        result.error = UNREADABLE
+        return result
+    wanted, result.skipped = parsed
+    linked = {key_text(key) for key in state.current}
+    new = [key for key in wanted if key_text(key) not in linked]
+    found = await choosable(request, state.target, new) if new else {}
+    result.skipped += [key_text(key) for key in new if key_text(key) not in found]
+    plan = plan_links(state.current, set(state.names), wanted, lambda key: key_text(key) in found)
+    if len(plan.final) > MAX_LINKS:
+        result.error = OVER_LIMIT
+    elif not plan.add and not plan.remove:
+        result.reason = UNCHANGED_REASON
+    else:
+        result.change = LinkChange(state.info, plan.add, plan.remove)
+    return result
+
+
+def _skipped_note(note: str, skipped: list[str]) -> str:
+    if not skipped:
+        return note
+    keys = ", ".join(f"#{printable_line(text)}" for text in skipped[:10])
+    more = f" and {len(skipped) - 10} more" if len(skipped) > 10 else ""
+    return note + LINK_SKIPPED.format(keys=keys + more)
+
+
 async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: ChangeRecord) -> _RevertPlan:
     ctx = ctx_of(request)
     zone = ctx.site.zone
     models = _Models(ctx)
     current = {info.name: info for info in admin.fields if info.type not in _SKIPPED_KINDS}
+    link_infos = {info.name: info for info in admin.fields if info.type is FieldType.M2M}
     position = {info.name: index for index, info in enumerate(admin.fields)}
-    writable = {
-        field.info.name
-        for field in form_fields(admin, admin.sensitive, is_new=False, view_only=False)
-        if not field.readonly
-    }
+    form = form_fields(admin, admin.sensitive, is_new=False, view_only=False)
+    writable = {field.info.name for field in form if not field.readonly}
     stored = change.changes if isinstance(change.changes, dict) else {}
     names = _stored_names(change, position)
     raw = ctx.adapter.to_dict(obj)
@@ -234,9 +343,34 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
     reasons: dict[str, str] = {}
     errors: dict[str, str] = {}
     values: dict[str, Any] = {}
+    link_names = LinkNames(request)
+    by_name = {info.name: info for info in admin.fields}
+    await link_names.prepare([(change, by_name)])
+    shown_change = link_names.redact(change, by_name)
+    wanted_links = [
+        form_field for form_field in form if form_field.info.name in stored and form_field.info.name in writable
+    ]
+    states = await load_states(request, admin, obj, [form_field for form_field in wanted_links if form_field.info.type is FieldType.M2M])
+    link_plans: dict[str, _LinkRevert] = {}
     for name in names:
         entry = stored[name]
         info = current.get(name)
+        if _is_link(change, name, link_infos.get(name)):
+            link_info = link_infos.get(name)
+            if name in admin.sensitive or _marked_sensitive(change, name, entry, link_info):
+                reasons[name] = SENSITIVE_REASON
+            elif link_info is None:
+                reasons[name] = REMOVED_REASON
+            elif name not in writable or name not in states:
+                reasons[name] = READ_ONLY_REASON
+            else:
+                plan = await _revert_links(request, states[name], entry)
+                link_plans[name] = plan
+                if plan.error is not None:
+                    errors[name] = plan.error
+                elif plan.reason is not None:
+                    reasons[name] = plan.reason
+            continue
         if name in admin.sensitive or _marked_sensitive(change, name, entry, info):
             reasons[name] = SENSITIVE_REASON
         elif info is None:
@@ -259,6 +393,7 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
     checked = await _lookups(ctx, models, [subject], lambda position, info: False)
     errors.update(checked[0])
     data = {name: value for name, value in values.items() if name not in errors}
+    links = {name: plan.change for name, plan in link_plans.items() if plan.change is not None and name not in errors}
     reprs = await ctx.adapter.fk_reprs(obj)
     rows = []
     for name in names:
@@ -266,13 +401,31 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
         hidden = reasons.get(name) == SENSITIVE_REASON
         entry = stored[name]
         old = entry.get("old") if isinstance(entry, dict) else None
+        error = errors.get(name)
+        if _is_link(change, name, link_infos.get(name)):
+            plan = link_plans.get(name, _LinkRevert())
+            shown_entry = shown_change.changes.get(name) if isinstance(shown_change.changes, dict) else None
+            shown_old = shown_entry.get("old") if isinstance(shown_entry, dict) else None
+            note = error or reasons.get(name) or WRITES
+            rows.append(
+                RevertRow(
+                    label=_stored_label(change, name, link_infos.get(name)),
+                    current="" if hidden else plan.current,
+                    target="" if hidden else links_text(shown_old),
+                    note=_skipped_note(note, plan.skipped),
+                    hidden=hidden,
+                    removed=link_infos.get(name) is None,
+                    writes=error is None and name in links,
+                    error=error is not None,
+                )
+            )
+            continue
         if hidden or info is None:
             shown_now = ""
         else:
             visible = views_form._viewable_target(request, info) is not None
             fk_repr = reprs.get(name) if visible else None
             shown_now = display_value(encode_value(raw.get(info.column), info, fk_repr), info.type.value, zone)
-        error = errors.get(name)
         rows.append(
             RevertRow(
                 label=_stored_label(change, name, info),
@@ -285,7 +438,7 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
                 error=error is not None,
             )
         )
-    return _RevertPlan(rows, data, errors)
+    return _RevertPlan(rows, data, errors, links)
 
 
 def _history_url(request: Request, key: str, pk: Any) -> str:
@@ -339,11 +492,11 @@ async def revert_page(request: Request, key: str, raw_pk: str, raw_action: str) 
         return await _revert_page(request, admin, key, obj, entry, plan)
     if plan.errors:
         return await _revert_page(request, admin, key, obj, entry, plan, 400)
-    if not plan.data:
+    if not plan.data and not plan.links:
         return _redirect(request, _history_url(request, key, pk), NOTHING_TO_REVERT)
     meta = {"revert": _entry_meta(entry, key, str(pk))}
     try:
-        saved = await views_form._write(request, admin, obj, plan.data, meta, "reverted")
+        saved = await views_form._write(request, admin, obj, plan.data, meta, "reverted", plan.links)
     except views_form._Rejected as rejected:
         return await _revert_page(request, admin, key, obj, entry, plan, 400, rejected.message)
     return _redirect(request, _history_url(request, key, pk), saved.message)
@@ -493,6 +646,8 @@ class _Restore:
         ]
         self.index = self._index()
         self.firsts: dict[str, str | None] = {}
+        self.link_fields = self.ctx.adapter.link_fields()
+        self.names = LinkNames(request)
 
     def _index(self) -> dict[tuple[str, str, str], int]:
         index: dict[tuple[str, str, str], int] = {}
@@ -594,6 +749,7 @@ class _Restore:
             row.problems.append(f"{label}: {message}")
             row.values.append(ValueRow(label, shown, message, hidden, False))
         known = {info.name for info in fields}
+        known |= self.row_links(row, change, snapshot, sensitive, visible)
         for name, stored in snapshot.items():
             if not isinstance(name, str) or name in known:
                 continue
@@ -603,6 +759,171 @@ class _Restore:
             row.problems.append(f"{label}: {REMOVED_REASON}")
             row.values.append(ValueRow(label, shown, REMOVED_REASON, hidden, True))
         return row
+
+    async def prepare(self) -> None:
+        self.names = LinkNames(self.request)
+        await self.names.prepare(
+            [(change, {info.name: info for info in self.fields(change.model_key)}) for change in self.deletes]
+        )
+
+    def row_links(
+        self, row: _Row, change: ChangeRecord, snapshot: dict, sensitive: set[str], visible: bool
+    ) -> set[str]:
+        key = row.key
+        infos = {info.name: info for info in self.fields(key) if info.type is FieldType.M2M}
+        removable = {link.field for link in self.link_fields if link.model_key == key and link.removed_with_ends}
+        shown = self.names.redact(change, infos).snapshot
+        handled = set()
+        for name, stored in snapshot.items():
+            if isinstance(name, str) and name not in infos and _label_entry(change, name).get("type") == "m2m":
+                handled.add(name)
+                label = _stored_label(change, name, None) if visible else printable_line(name)
+                hidden = _marked_sensitive(change, name, stored, None)
+                row.values.append(ValueRow(label, "" if hidden else links_text(shown.get(name)), LINKS_REMOVED_FIELD, hidden, True))
+        schema = LazySchema(self.ctx.adapter)
+        for name, info in infos.items():
+            if name not in removable and name not in snapshot:
+                continue
+            handled.add(name)
+            label = _stored_label(change, name, info) if visible else printable_line(name)
+            stored = snapshot.get(name)
+            if name not in snapshot:
+                row.values.append(ValueRow(label, EMPTY_VALUE, LINKS_NOT_RECORDED, False, False))
+            elif name in sensitive or _marked_sensitive(change, name, stored, info):
+                row.values.append(ValueRow(label, "", LINKS_SENSITIVE, True, False))
+            elif not isinstance(stored, list):
+                row.values.append(ValueRow(label, links_text(stored), LINKS_COUNTED, False, False))
+            else:
+                key_info = target_key(schema, info)
+                keys = []
+                for item in stored:
+                    if not isinstance(item, dict) or "pk" not in item or key_info is None:
+                        continue
+                    try:
+                        keys.append(parse_scalar(key_info, safe_text(item["pk"])))
+                    except ValueError:
+                        continue
+                row.links[name] = keys
+                note = LINKS_PUT_BACK if stored else ""
+                row.values.append(ValueRow(label, links_text(shown.get(name)), note, False, False))
+        reverse = change.changes.get("linked_from") if isinstance(change.changes, dict) else None
+        for entry in reverse if isinstance(reverse, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
+                continue
+            if not isinstance(entry.get("field"), str) or not isinstance(entry.get("rows"), list):
+                continue
+            owners = [safe_text(item["pk"]) for item in entry["rows"] if isinstance(item, dict) and "pk" in item]
+            row.linked_from.append((entry["model"], entry["field"], owners))
+        return handled
+
+    def link_subject(self, row: _Row) -> str:
+        return self.subject(row.change) if row.change is not None else printable_line(safe_text(row.pk))
+
+    def link_label(self, key: str, name: str) -> str:
+        target = self.visible(key)
+        if target is None:
+            return printable_line(name)
+        return next((info.label for info in target.fields if info.name == name), printable_line(name))
+
+    def link_editable(self, key: str, name: str) -> bool:
+        target = self.models.admin(key)
+        if target is None or not target.options.has_view_permission(self.request):
+            return False
+        fields = form_fields(target, target.sensitive, is_new=False, view_only=False)
+        return any(form_field.info.name == name and not form_field.readonly for form_field in fields)
+
+    async def link_plan(self, rows: list[_Row]) -> _LinkPlan:
+        plan = _LinkPlan()
+        restored = {(row.key, key_text(row.pk)) for row in rows}
+        seen: set[tuple[str, str, str, str]] = set()
+
+        def add(write: _LinkWrite) -> None:
+            mark = (write.model, write.field, key_text(write.owner), key_text(write.target))
+            if mark not in seen:
+                seen.add(mark)
+                plan.writes.append(write)
+
+        def skip(row: _Row, key: str, name: str, texts: list[str], reason: str) -> None:
+            if not texts:
+                return
+            keys = ", ".join(f"#{printable_line(text)}" for text in texts[:10])
+            more = f" and {len(texts) - 10} more" if len(texts) > 10 else ""
+            label = self.link_label(key, name)
+            plan.skipped.append(ReferenceView(f"{self.link_subject(row)}: {label}: {keys}{more}", reason))
+            plan.left_out += len(texts)
+
+        for row in rows:
+            infos = {info.name: info for info in self.fields(row.key) if info.type is FieldType.M2M}
+            for name, keys in row.links.items():
+                texts = [key_text(key) for key in keys]
+                info = infos[name]
+                target = viewable(self.request, info.relation.target) if info.relation is not None else None
+                if not self.link_editable(row.key, name):
+                    skip(row, row.key, name, texts, "Left out: the form does not let you edit this field.")
+                    continue
+                if target is None:
+                    skip(row, row.key, name, texts, f"Left out: {NOT_CHOOSABLE_REASON}")
+                    continue
+                pending = [key for key in keys if (info.relation.target, key_text(key)) not in restored]
+                found = await choosable(self.request, target, pending) if pending else {}
+                missing = []
+                for key in keys:
+                    text = key_text(key)
+                    if (info.relation.target, text) in restored or text in found:
+                        add(_LinkWrite(row.key, name, row.pk, key))
+                    else:
+                        missing.append(text)
+                skip(row, row.key, name, missing, "Left out: that row no longer exists or you cannot choose it.")
+            for owner_key, name, texts in row.linked_from:
+                await self.reverse_links(row, owner_key, name, texts, restored, add, skip)
+        return plan
+
+    async def reverse_links(
+        self,
+        row: _Row,
+        owner_key: str,
+        name: str,
+        texts: list[str],
+        restored: set[tuple[str, str]],
+        add: Callable[[_LinkWrite], None],
+        skip: Callable[..., None],
+    ) -> None:
+        owner = self.models.admin(owner_key)
+        if owner is None or not owner.options.has_view_permission(self.request) or own_save(owner):
+            skip(row, owner_key, name, texts, "Left out: you cannot change those rows here.")
+            return
+        if not self.link_editable(owner_key, name):
+            skip(row, owner_key, name, texts, "Left out: the form of those rows does not let you edit this field.")
+            return
+        keys: dict[str, Any] = {}
+        unreadable = []
+        for text in texts:
+            try:
+                keys[text] = self.ctx.adapter.parse_pk(owner.info.model, text)
+            except (ValueError, TypeError):
+                unreadable.append(text)
+        skip(row, owner_key, name, unreadable, "Left out: its key cannot be read.")
+        existing = [key for text, key in keys.items() if (owner_key, text) not in restored]
+        rows = await scoped_rows(owner, self.ctx.adapter, existing, self.request) if existing else []
+        allowed = {
+            key_text(self.ctx.adapter.pk_of(obj))
+            for obj in rows
+            if owner.options.has_change_permission(self.request, obj)
+        }
+        counts = await self.ctx.adapter.count_links(owner.info.model, name, existing, "owner") if existing else {}
+        full = {key_text(key) for key, count in counts.items() if count >= MAX_LINKS}
+        refused, crowded = [], []
+        for text, key in keys.items():
+            if (owner_key, text) in restored:
+                add(_LinkWrite(owner_key, name, key, row.pk))
+            elif text in full:
+                crowded.append(text)
+            elif text in allowed:
+                add(_LinkWrite(owner_key, name, key, row.pk))
+            else:
+                refused.append(text)
+        skip(row, owner_key, name, refused, "Left out: that row no longer exists or you may not change it.")
+        skip(row, owner_key, name, crowded, f"Left out: that row has {MAX_LINKS} or more links here.")
 
     def parents(self, position: int) -> set[int]:
         change = self.deletes[position]
@@ -856,11 +1177,9 @@ class _Restore:
             self.firsts[subject] = link
         return SAME_ACTION.format(subject=subject)
 
-    def has_links(self, rows: list[_Row]) -> bool:
-        linked = self.models.with_links()
-        return any(row.key in linked for row in rows)
-
-    async def apply(self, rows: list[_Row], plan: InsertPlan, references: list[_Reference]) -> list[_Reference]:
+    async def apply(
+        self, rows: list[_Row], plan: InsertPlan, references: list[_Reference], links: _LinkPlan | None = None
+    ) -> list[_Reference]:
         adapter = self.ctx.adapter
         history = self.ctx.history
         for position in plan.order:
@@ -888,6 +1207,27 @@ class _Restore:
                 changed.append((reference, before))
             else:
                 late.append(reference)
+        restored = {(row.key, key_text(row.pk)) for row in rows}
+        owners: dict[tuple[str, str], tuple[str, Any, set[str]]] = {}
+        written: dict[tuple[str, str], set[str]] = {}
+        for write in links.writes if links is not None else []:
+            mark = (write.model, key_text(write.owner))
+            written.setdefault(mark, set()).add(write.field)
+            if mark not in restored:
+                owner = owners.setdefault(mark, (write.model, write.owner, set()))
+                owner[2].add(write.field)
+        link_befores = {}
+        for mark, (key, pk, names) in owners.items():
+            infos = [info for info in self.fields(key) if info.name in names]
+            obj = await adapter.get(self.models.info(key).model, pk)
+            if obj is not None:
+                link_befores[mark] = (history.snapshot(obj), await link_sets(self.ctx, key, pk, infos), infos)
+        grouped: dict[tuple[str, str, str], tuple[Any, list[Any]]] = {}
+        for write in links.writes if links is not None else []:
+            group = grouped.setdefault((write.model, write.field, key_text(write.owner)), (write.owner, []))
+            group[1].append(write.target)
+        for (key, name, _), (owner, targets) in grouped.items():
+            await self.write(adapter.add_links(self.models.info(key).model, name, owner, targets))
         meta = {"restore": _entry_meta(self.entry, self.key, str(self.pk))}
         async with history.action(
             actor=self.ctx.actor,
@@ -899,10 +1239,18 @@ class _Restore:
         ) as act:
             for position in plan.order:
                 row = rows[position]
-                await act.record_create(await adapter.get(self.models.info(row.key).model, row.pk))
+                names = set(row.links) | written.get((row.key, key_text(row.pk)), set())
+                infos = [info for info in self.fields(row.key) if info.name in names]
+                created = await link_sets(self.ctx, row.key, row.pk, infos) if infos else {}
+                await act.record_create(await adapter.get(self.models.info(row.key).model, row.pk), links=created)
             for reference, before in changed:
                 obj = await adapter.get(self.models.info(reference.key).model, reference.pk)
                 await act.record_update(obj, before=before)
+            for mark, (snapshot, links_before, infos) in link_befores.items():
+                key, pk, _ = owners[mark]
+                obj = await adapter.get(self.models.info(key).model, pk)
+                links_after = await link_sets(self.ctx, key, pk, infos)
+                await act.record_update(obj, before=snapshot, links_before=links_before, links_after=links_after)
         return late
 
     async def write(self, pending: Awaitable[Any]) -> Any:
@@ -956,6 +1304,7 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
     if existing is not None:
         return _exists_again(request, admin, key, pk, existing)
     restore = _Restore(request, admin, key, pk, entry, change)
+    await restore.prepare()
     target = restore.row(change, pk)
     closure, others, unstored = restore.parts()
     await restore.check_references([closure, others])
@@ -982,9 +1331,10 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
             *(others.problems if want_others else []),
         ]
         if not problems and chosen.plan is not None:
+            link_plan = await restore.link_plan(rows)
             try:
                 async with ctx.adapter.atomic():
-                    late = await restore.apply(rows, chosen.plan, put_back)
+                    late = await restore.apply(rows, chosen.plan, put_back, link_plan)
             except _Refused as refused:
                 problems = [refused.message]
             else:
@@ -992,6 +1342,7 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
                 chosen_parts = [part for part, wanted in ((closure, want_closure), (others, want_others)) if wanted]
                 left = sum(1 for part in chosen_parts for reference in part.references if reference.left)
                 message = _restored_message(admin, restore.text(change), len(rows) - 1, written, len(late), left)
+                message += _links_message(len(link_plan.writes), link_plan.left_out)
                 return _redirect(request, url(request, "m", key, pk, ""), message)
         sections.append(Section("Nothing was restored:", list(dict.fromkeys(problems))))
     else:
@@ -1006,6 +1357,8 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
             fresh = _new(items, shown)
             if fresh:
                 sections.append(Section(title, fresh))
+    shown_rows = rows if posted else [target, *(closure.rows if default_closure else [])]
+    link_plan = await restore.link_plan(shown_rows)
     return render(
         request,
         "restore.html",
@@ -1038,7 +1391,8 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         unstored_references=[*_reference_views(restore, _skipped(closure, others)), *unstored],
         sections=sections,
         can_submit=can_submit,
-        links_note=restore.has_links(everything_rows),
+        link_count=len(link_plan.writes),
+        skipped_links=link_plan.skipped,
         action=url(request, "m", key, pk, "history", entry.action_id, "restore"),
         zone=ctx.site.zone_name,
     )
@@ -1076,6 +1430,15 @@ def _exists_again(request: Request, admin: BoundAdmin, key: str, pk: Any, existi
         object_link=link,
         object_label=f"Open {admin.label.lower()} {text}",
     )
+
+
+def _links_message(written: int, skipped: int) -> str:
+    message = ""
+    if written:
+        message += f" {'1 link was' if written == 1 else f'{written} links were'} put back."
+    if skipped:
+        message += f" {'1 link was' if skipped == 1 else f'{skipped} links were'} left out."
+    return message
 
 
 def _restored_message(

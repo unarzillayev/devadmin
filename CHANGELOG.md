@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Added
+
+- Many-to-many fields declared on a model are editable in the add and change forms: the linked rows are
+  listed with checkboxes, and rows are added through the same autocomplete as a foreign key. Without
+  JavaScript, the key of a row can be typed in. `fields`, `fieldsets`, `exclude` and `readonly_fields`
+  apply to them. Links to rows the user may not see are shown by key and kept. A field with more than
+  500 links is read-only.
+- Link changes are written in the same transaction as the object and recorded in its history entry as
+  the field's old and new sets, with the names of the linked rows. History pages show what was added
+  and removed.
+- A delete records the links the database removes with each deleted object, on both sides of the
+  relation. A restore puts them back where both ends exist and the user may edit them; a revert puts a
+  many-to-many field back to its old set. Links that cannot be put back are listed, never blocking.
+- The many-to-many autocomplete, the rows a form may link to and the link names on history pages apply
+  the target's row scope and its `has_view_permission(request, obj)`.
+
+Changed
+
+- An overridden `save_model` never receives many-to-many links in `data`; the panel writes them after it
+  returns, and does not call it when only links changed.
+- An adapter must provide `link_fields`, `count_links`, `read_links`, `add_links` and `remove_links`.
+  This concerns only adapters written outside this package.
+
+No migration is needed: the history tables are unchanged. Entries written by 0.1 and 0.2 have no link
+data; they are shown as before, and a restore from them says that links were not recorded.
+
 ## 0.2.0
 
 Added
