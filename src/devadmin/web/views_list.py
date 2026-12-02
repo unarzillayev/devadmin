@@ -202,7 +202,8 @@ async def index(request: Request) -> Response:
         for title, admins in groups
     ]
     recent = await recent_entries(request, HOME_RECENT)
-    return render(request, "index.html", index_groups=modules, recent=recent, hide_nav=True)
+    zone = ctx_of(request).site.zone_name
+    return render(request, "index.html", index_groups=modules, recent=recent, zone=zone, hide_nav=True)
 
 
 @router.get("/m/{key}/")
@@ -216,7 +217,7 @@ async def list_response(
 ) -> Response:
     ctx = ctx_of(request)
     params = parse_list_params(admin, raw)
-    result = await run_list(admin, ctx.adapter, params, request, ctx.config.exact_count_threshold)
+    result = await run_list(admin, ctx.adapter, params, request, ctx.config.exact_count_threshold, ctx.site.zone)
     current = {name: value for name, value in raw.items() if value != ""}
     links = ListLinks(request, key, current)
     rows = []
@@ -243,4 +244,5 @@ async def list_response(
         actions=list(available_actions(request, admin).values()),
         list_query=urlencode(current),
         action_error=error,
+        zone=ctx.site.zone_name if result.zoned else None,
     )

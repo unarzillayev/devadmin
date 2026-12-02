@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from tortoise import connections
@@ -999,3 +1000,94 @@ def test_a_too_long_decimal_inside_wide_bounds_gets_the_size_message():
         parse_field(field, "1" * 41)
     with pytest.raises(ValueError, match="^At most 2 decimal places\\.$"):
         parse_field(field, "1" * 41 + ".123")
+
+
+BERLIN = ZoneInfo("Europe/Berlin")
+TASHKENT = ZoneInfo("Asia/Tashkent")
+
+
+@pytest.mark.parametrize("text, zone, expected", [
+    ("2026-12-01T15:30", TASHKENT, datetime(2026, 12, 1, 10, 30, tzinfo=UTC)),
+    ("2026-12-01T15:30:05.25", TASHKENT, datetime(2026, 12, 1, 10, 30, 5, 250000, tzinfo=UTC)),
+    ("2026-12-01T15:30:05Z", TASHKENT, datetime(2026, 12, 1, 15, 30, 5, tzinfo=UTC)),
+    ("2026-12-01T15:30+01:00", TASHKENT, datetime(2026, 12, 1, 14, 30, tzinfo=UTC)),
+    ("2026-07-01T12:00", BERLIN, datetime(2026, 7, 1, 10, 0, tzinfo=UTC)),
+    ("2026-12-01T12:00", BERLIN, datetime(2026, 12, 1, 11, 0, tzinfo=UTC)),
+    ("2026-10-25T02:30", BERLIN, datetime(2026, 10, 25, 0, 30, tzinfo=UTC)),
+    ("2026-10-25T02:30+01:00", BERLIN, datetime(2026, 10, 25, 1, 30, tzinfo=UTC)),
+    ("2026-03-29T03:00", BERLIN, datetime(2026, 3, 29, 1, 0, tzinfo=UTC)),
+])
+def test_a_typed_date_time_is_read_in_the_display_zone(text, zone, expected):
+    value = parse_field(info("f", FieldType.DATETIME), text, zone=zone)
+    assert value == expected and value.utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize("text", ["2026-03-29T02:00", "2026-03-29T02:30", "2026-03-29T02:59:59.999"])
+def test_a_time_the_clocks_skip_is_refused(text):
+    with pytest.raises(ValueError, match="^This time does not exist in Europe/Berlin: the clocks skip it\\.$"):
+        parse_field(info("f", FieldType.DATETIME), text, zone=BERLIN)
+    assert parse_form([editable(info("f", FieldType.DATETIME))], {"f": text}, zone=BERLIN).errors == {
+        "f": "This time does not exist in Europe/Berlin: the clocks skip it."
+    }
+
+
+def test_a_date_time_out_of_range_in_the_display_zone_is_refused():
+    with pytest.raises(ValueError, match="^Enter a valid date and time\\.$"):
+        parse_field(info("f", FieldType.DATETIME), "0001-01-01T00:00", zone=TASHKENT)
+
+
+def test_time_and_date_fields_ignore_the_display_zone():
+    assert parse_field(info("t", FieldType.TIME), "13:45", zone=TASHKENT) == time(13, 45, tzinfo=UTC)
+    assert parse_field(info("d", FieldType.DATE), "2026-12-01", zone=TASHKENT) == date(2026, 12, 1)
+    fields = [editable(info("t", FieldType.TIME)), editable(info("d", FieldType.DATE))]
+    row = {"t_col": time(23, 30, tzinfo=UTC), "d_col": date(2026, 12, 1)}
+    assert initial_values(fields, row, zone=TASHKENT) == {"t": "23:30:00", "d": "2026-12-01"}
+
+
+def test_initial_values_show_aware_date_times_in_the_display_zone():
+    fields = [
+        editable(info("utc", FieldType.DATETIME)),
+        editable(info("offset", FieldType.DATETIME)),
+        editable(info("naive", FieldType.DATETIME)),
+        editable(info("first", FieldType.DATETIME)),
+        editable(info("second", FieldType.DATETIME)),
+    ]
+    row = {
+        "utc_col": datetime(2026, 12, 1, 10, 30, 5, 123000, tzinfo=UTC),
+        "offset_col": datetime(2026, 12, 1, 15, 30, tzinfo=timezone(timedelta(hours=5))),
+        "naive_col": datetime(2026, 12, 1, 10, 30),
+        "first_col": datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+        "second_col": datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
+    }
+    assert initial_values(fields, row, zone=BERLIN) == {
+        "utc": "2026-12-01T11:30:05.123",
+        "offset": "2026-12-01T11:30:00",
+        "naive": "2026-12-01T10:30:00",
+        "first": "2026-10-25T02:30:00",
+        "second": "2026-10-25T02:30:00",
+    }
+
+
+@pytest.mark.parametrize("moment", [
+    datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+    datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
+    datetime(2026, 10, 25, 1, 0, tzinfo=UTC),
+    datetime(2026, 3, 29, 0, 59, 59, 999000, tzinfo=UTC),
+    datetime(2026, 3, 29, 1, 0, tzinfo=UTC),
+    datetime(2026, 7, 1, 12, 0, 1, 500000, tzinfo=UTC),
+])
+@pytest.mark.parametrize("zone", [BERLIN, TASHKENT, UTC])
+def test_an_untouched_date_time_stays_unchanged_in_any_zone(moment, zone):
+    form = [editable(info("f", FieldType.DATETIME))]
+    initial = initial_values(form, {"f_col": moment}, zone=zone)
+    assert parse_form(form, initial, initial, zone=zone).data == {}
+    shortened = initial["f"].removesuffix(":00")
+    assert parse_form(form, {"f": shortened}, initial, zone=zone).data == {}
+
+
+def test_a_changed_date_time_is_written_as_the_instant_typed_in_the_display_zone():
+    form = [editable(info("f", FieldType.DATETIME))]
+    initial = initial_values(form, {"f_col": datetime(2026, 12, 1, 10, 30, tzinfo=UTC)}, zone=TASHKENT)
+    assert initial == {"f": "2026-12-01T15:30:00"}
+    result = parse_form(form, {"f": "2026-12-01T16:30"}, initial, zone=TASHKENT)
+    assert result.data == {"f": datetime(2026, 12, 1, 11, 30, tzinfo=UTC)}

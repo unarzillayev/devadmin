@@ -1,3 +1,5 @@
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from devadmin.adapters.base import FieldInfo, FieldType
@@ -79,3 +81,58 @@ def test_invisible_and_direction_characters_are_still_replaced(character):
 def test_values_keep_tab_newline_and_carriage_return_but_lines_do_not():
     assert printable_text("a\tb\nc\rd") == "a\tb\nc\rd"
     assert printable_line("a\tb\nc\rd") == "a�b�c�d"
+
+
+MOMENTS = [_field("title", FieldType.STR), _field("at", FieldType.DATETIME), _field("on", FieldType.DATE)]
+MOMENT_LABELS = {
+    "title": {"label": "Title", "type": "str"},
+    "at": {"label": "At", "type": "datetime"},
+    "on": {"label": "On", "type": "date"},
+}
+
+
+def test_stored_date_times_are_shown_in_the_display_zone():
+    change = _change(
+        {
+            "title": {"old": "2026-12-01T10:30:00+00:00", "new": "x"},
+            "at": {"old": "2026-12-01T10:30:00+00:00", "new": "2026-12-01T10:30:05.123456+05:00"},
+            "on": {"old": "2026-12-01", "new": None},
+        },
+        MOMENT_LABELS,
+    )
+    title, at, on = render_change(change, MOMENTS, zone=ZoneInfo("Asia/Tashkent"))
+    assert title.old == "2026-12-01T10:30:00+00:00"
+    assert (at.old, at.new) == ("2026-12-01T15:30:00+05:00", "2026-12-01T10:30:05.123456+05:00")
+    assert (on.old, on.new) == ("2026-12-01", "-")
+
+
+@pytest.mark.parametrize("stored, shown", [
+    ("2026-12-01T10:30:00", "2026-12-01T10:30:00"),
+    ("not a date", "not a date"),
+    ("9999-12-31T23:00:00+00:00", "9999-12-31T23:00:00+00:00"),
+    (17, "17"),
+])
+def test_naive_and_unreadable_date_times_are_shown_as_stored(stored, shown):
+    change = _change({"at": {"old": None, "new": stored}}, MOMENT_LABELS)
+    (at,) = render_change(change, MOMENTS, zone=ZoneInfo("Asia/Tashkent"))
+    assert at.new == shown
+
+
+def test_a_delete_snapshot_shows_date_times_in_the_display_zone():
+    change = ChangeRecord(
+        model_key="models.Book",
+        object_pk="1",
+        object_repr="Old",
+        op="delete",
+        changes={},
+        snapshot={"at": "2026-10-25T01:30:00+00:00"},
+        field_labels=MOMENT_LABELS,
+    )
+    (at,) = render_change(change, MOMENTS, zone=ZoneInfo("Europe/Berlin"))
+    assert at.old == "2026-10-25T02:30:00+01:00"
+
+
+def test_a_date_time_already_in_the_display_zone_keeps_its_stored_text():
+    change = _change({"at": {"old": "2026-12-01T10:30:00+00:00", "new": "2026-12-01T10:30:00.5+00:00"}}, MOMENT_LABELS)
+    (at,) = render_change(change, MOMENTS)
+    assert (at.old, at.new) == ("2026-12-01T10:30:00+00:00", "2026-12-01T10:30:00.5+00:00")

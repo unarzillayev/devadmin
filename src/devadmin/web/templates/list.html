@@ -64,6 +64,7 @@
 </div>
 {% if selectable %}</form>{% endif %}
 {% include "_pagination.html" %}
+{% if zone %}<p class="zone-note">Times are in {{ zone }}.</p>{% endif %}
 </div>
 {% if filters %}
 <aside class="filters-panel module" aria-label="Filters">

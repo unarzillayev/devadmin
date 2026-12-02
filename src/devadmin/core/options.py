@@ -63,6 +63,8 @@ class SimpleFilter:
 
 
 class ModelAdmin:
+    label: str | None = None
+    label_plural: str | None = None
     list_display: list[str] | None = None
     list_display_links: list[str] | None = None
     search_fields: list[str] | None = None

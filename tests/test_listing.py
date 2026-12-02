@@ -3,6 +3,7 @@ import dataclasses
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -971,3 +972,28 @@ def admin_for_per_page(site, per_page):
     import dataclasses
 
     return dataclasses.replace(site.get("models.Book"), list_per_page=per_page)
+
+
+async def test_aware_date_times_are_shown_in_the_display_zone(db, make_site, adapter, books):
+    admin = make_site(overrides={"models.Book": Formats}).get("models.Book")
+    params = parse_list_params(admin, {"o": "1"})
+    result = await run_list(admin, adapter, params, None, THRESHOLD, zone=ZoneInfo("Europe/Berlin"))
+    row = dict(zip(Formats.list_display, result.cells[0]))
+    assert row["aware"] == Cell("2026-11-30 23:30", None, False) and row["aware"].zoned
+    assert row["naive"] == Cell("2026-12-01 03:30", None, False) and not row["naive"].zoned
+    assert row["day"] == Cell("2026-12-01", None, False) and not row["day"].zoned
+    assert result.zoned
+
+
+async def test_a_list_without_aware_date_times_says_so(db, make_site, adapter, books):
+    admin = admin_for(make_site, "models.Book", list_display=["title", "published_on"])
+    result = await run_list(admin, adapter, parse_list_params(admin, {}), None, THRESHOLD, zone=ZoneInfo("Asia/Tashkent"))
+    assert not result.zoned
+
+
+async def test_date_time_fields_follow_the_display_zone(kinds_site, adapter):
+    await Gadget.create(code="g-1", happened_at=datetime(2026, 1, 2, 22, 5, tzinfo=UTC))
+    built = kinds_site({"kinds.Gadget": admin_class(list_display=["code", "happened_at"])})
+    admin = built.get("kinds.Gadget")
+    result = await run_list(admin, adapter, parse_list_params(admin, {}), None, THRESHOLD, zone=ZoneInfo("Asia/Tashkent"))
+    assert texts(result) == [["g-1", "2026-01-03 03:05"]] and result.zoned

@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import Any
 
 from fastapi import APIRouter
@@ -92,20 +92,23 @@ def _shown(text: str) -> Shown:
     return Shown(text[:SHOWN_LIMIT], text, len(text) > SHOWN_LIMIT)
 
 
-def _when(moment: Any) -> tuple[str, str]:
+def _when(moment: Any, zone: tzinfo) -> tuple[str, str]:
     if not isinstance(moment, datetime):
         text = printable_line(moment)
         return text, text
-    utc = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-    return utc.strftime("%Y-%m-%d %H:%M"), utc.isoformat()
+    aware = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+    local = aware.astimezone(zone)
+    return local.strftime("%Y-%m-%d %H:%M"), local.isoformat()
 
 
 def _row_view(row: DiffRow) -> RowView:
     return RowView(row.label, row.removed, row.sensitive, _shown(row.old), _shown(row.new))
 
 
-def _entry(entry: HistoryEntry, changes: list[ChangeView], lines: list[ChangeLine], more: int) -> EntryView:
-    date, iso = _when(entry.created_at)
+def _entry(
+    entry: HistoryEntry, changes: list[ChangeView], lines: list[ChangeLine], more: int, zone: tzinfo
+) -> EntryView:
+    date, iso = _when(entry.created_at, zone)
     return EntryView(
         date=date,
         iso=iso,
@@ -119,10 +122,10 @@ def _entry(entry: HistoryEntry, changes: list[ChangeView], lines: list[ChangeLin
     )
 
 
-def _change_view(entry: HistoryEntry, change: ChangeRecord, admin: BoundAdmin) -> ChangeView:
+def _change_view(entry: HistoryEntry, change: ChangeRecord, admin: BoundAdmin, zone: tzinfo) -> ChangeView:
     op = printable_line(change.op)
     note = f"This object was {_PAST.get(change.op, op)} by this action." if change.op != entry.kind else ""
-    return ChangeView(op, note, [_row_view(row) for row in render_change(change, admin.fields)])
+    return ChangeView(op, note, [_row_view(row) for row in render_change(change, admin.fields, zone)])
 
 
 LOADED, GONE, UNLOADABLE = "loaded", "gone", "unloadable"
@@ -183,8 +186,10 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     object_pk = str(pk)
     found = await ctx.adapter.history.object_history(admin.info.key, object_pk, (page - 1) * PER_PAGE, PER_PAGE + 1)
     entries = found[:PER_PAGE]
+    zone = ctx.site.zone
     views = [
-        _entry(entry, [_change_view(entry, change, admin) for change in entry.changes], [], 0) for entry in entries
+        _entry(entry, [_change_view(entry, change, admin, zone) for change in entry.changes], [], 0, zone)
+        for entry in entries
     ]
     stored_reprs = [change.object_repr for entry in entries for change in entry.changes if change.object_repr]
     object_text = _live_text(request, admin, obj) if state == LOADED else None
@@ -201,6 +206,7 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
         object_link=url(request, "m", key, pk, "") if state == LOADED else None,
         entries=views,
         page=page,
+        zone=ctx.site.zone_name,
         **_pages(request, page, len(found) > PER_PAGE, "m", key, pk, "history"),
     )
 
@@ -234,10 +240,11 @@ def _line(request: Request, change: ChangeRecord, visible: _Visible) -> ChangeLi
 
 def _recent_views(request: Request, entries: list[HistoryEntry], line_limit: int) -> list[Any]:
     visible = _Visible(request)
+    zone = ctx_of(request).site.zone
     views = []
     for entry in entries:
         lines = [_line(request, change, visible) for change in entry.changes[:line_limit]]
-        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0)))
+        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0), zone))
     return views
 
 
@@ -257,5 +264,6 @@ async def recent_page(request: Request) -> Response:
         "recent.html",
         entries=views,
         page=page,
+        zone=ctx.site.zone_name,
         **_pages(request, page, len(found) > PER_PAGE, "history"),
     )

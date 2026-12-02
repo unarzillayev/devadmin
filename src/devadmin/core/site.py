@@ -1,13 +1,14 @@
 import importlib
 import inspect
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping
+from datetime import UTC, tzinfo
 from typing import TYPE_CHECKING, Any, TypeVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from devadmin.adapters.base import FieldInfo, FieldType, ModelInfo
 from devadmin.config import AdminConfig
-from devadmin.core.binding import ActionSpec, BoundAdmin, Column, bind_admin, list_problem
+from devadmin.core.binding import ActionSpec, BoundAdmin, Column, bind_admin, list_problem, model_label, plural_label
 from devadmin.core.options import ConfigError, ModelAdmin
 
 if TYPE_CHECKING:
@@ -21,8 +22,6 @@ HISTORY_TABLES = frozenset({"devadmin_action", "devadmin_change"})
 _EXCEPTION_TEXT_LIMIT = 100
 
 _registry: list[tuple[str, Any]] = []
-
-_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def _registration_identity(key: str, cls: Any) -> tuple[str, str | None, str | None]:
@@ -52,19 +51,6 @@ def _registrations_under(entries: list[str]) -> list[tuple[str, Any]]:
             if (module == entry or module.startswith(entry + ".")) and (key, cls) not in found:
                 found.append((key, cls))
     return found
-
-
-def model_label(name: str) -> str:
-    first, *rest = _WORD_BREAK.sub(" ", name).split(" ")
-    return " ".join([first, *(word if len(word) > 1 and word.isupper() else word.lower() for word in rest)])
-
-
-def plural_label(label: str) -> str:
-    if label.endswith(("s", "x", "z", "ch", "sh")):
-        return label + "es"
-    if label.endswith("y") and len(label) > 1 and label[-2].lower() not in "aeiou":
-        return label[:-1] + "ies"
-    return label + "s"
 
 
 def _default_group(module: str) -> str:
@@ -113,12 +99,28 @@ def _groups(config: AdminConfig, errors: list[str]) -> dict[str, list[str]]:
     return groups
 
 
+def _zone(config: AdminConfig, errors: list[str]) -> tuple[tzinfo, str]:
+    name = config.timezone
+    if not isinstance(name, str):
+        errors.append("AdminConfig.timezone: must be a string, a time zone name such as 'Asia/Tashkent'")
+        return UTC, "UTC"
+    if name == "UTC":
+        return UTC, name
+    try:
+        return ZoneInfo(name), name
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        errors.append(f"AdminConfig.timezone: unknown time zone {name!r}")
+        return UTC, "UTC"
+
+
 class Site:
     def __init__(self, config: AdminConfig, overrides: Mapping[str, type[ModelAdmin]] | None = None) -> None:
         self.config = config
         self._overrides: list[tuple[str, Any]] = list((overrides or {}).items())
         self._admins: dict[str, BoundAdmin] = {}
         self._sensitive: dict[str, set[str]] = {}
+        self.zone: tzinfo = UTC
+        self.zone_name = "UTC"
 
     def register(self, key: str) -> Callable[[T], T]:
         def decorator(cls: T) -> T:
@@ -135,6 +137,7 @@ class Site:
         read_only_models = _name_list(config, "read_only_models", errors)
         admin_modules = _name_list(config, "admin_modules", errors)
         _name_list(config, "allowed_ips", errors)
+        zone, zone_name = _zone(config, errors)
         models = config.adapter.list_models()
         schema = {info.key: {field.name: field for field in config.adapter.describe(info.model)} for info in models}
         sensitive = {
@@ -168,7 +171,6 @@ class Site:
                     problem = f"could not be instantiated ({_exception_text(exc)})"
                 errors.append(f"{override.__name__}: {note}{problem}")
                 continue
-            label = model_label(info.name)
             admins[key] = bind_admin(
                 info,
                 schema,
@@ -177,14 +179,13 @@ class Site:
                 errors,
                 read_only=key in read_only_models,
                 group=groups[key],
-                label=label,
-                label_plural=plural_label(label),
                 shared=shared[override] > 1,
             )
         if errors:
             raise ConfigError("\n".join(errors))
         self._sensitive = sensitive
         self._admins = admins
+        self.zone, self.zone_name = zone, zone_name
 
     def get(self, key: str) -> BoundAdmin:
         return self._admins[key]
@@ -200,7 +201,7 @@ class Site:
         configured = list(self.config.groups or {})
         position = {name: index for index, name in enumerate(configured)}
         ordered = sorted(grouped.items(), key=lambda item: (position.get(item[0], len(position)), item[0]))
-        return [(name, sorted(admins, key=lambda admin: admin.info.name)) for name, admins in ordered]
+        return [(name, sorted(admins, key=lambda admin: admin.label_plural.lower())) for name, admins in ordered]
 
     def _collect_overrides(
         self, registered: Mapping[str, ModelInfo], admin_modules: list[str], errors: list[str]

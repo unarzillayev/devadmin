@@ -3,8 +3,8 @@ import logging
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, field as dataclass_field
+from datetime import UTC, date, datetime, tzinfo
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -49,6 +49,7 @@ class Cell:
     text: str
     boolean: bool | None
     link: bool
+    zoned: bool = dataclass_field(default=False, compare=False)
 
 
 @dataclass
@@ -66,6 +67,10 @@ class ListResult:
     rows: list[Any]
     cells: list[list[Cell]]
     page: PageInfo
+
+    @property
+    def zoned(self) -> bool:
+        return any(cell.zoned for row in self.cells for cell in row)
 
 
 def _quote(value: str) -> str:
@@ -281,7 +286,7 @@ def _joins(admin: BoundAdmin) -> list[str]:
 
 
 async def run_list(
-    admin: BoundAdmin, adapter: Adapter, params: ListParams, request: Any, threshold: int
+    admin: BoundAdmin, adapter: Adapter, params: ListParams, request: Any, threshold: int, zone: tzinfo = UTC
 ) -> ListResult:
     page = _check_page(admin, params.page)
     query = build_query(admin, params, request)
@@ -295,7 +300,7 @@ async def run_list(
     rows = fetched[:per_page]
     pages = None if total is None else max(1, math.ceil(total / per_page))
     models = {info.key: info.model for info in adapter.list_models()}
-    readers = [_reader(admin, models, column) for column in admin.list_columns]
+    readers = [_reader(admin, models, column, zone) for column in admin.list_columns]
     cells = [[await read(adapter, row) for read in readers] for row in rows]
     return ListResult(
         rows=rows,
@@ -315,7 +320,7 @@ async def _count(adapter: Adapter, model: Any, query: Query, threshold: int) -> 
 _Reader = Callable[[Adapter, Any], Awaitable[Cell]]
 
 
-def _reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column) -> _Reader:
+def _reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column, zone: tzinfo) -> _Reader:
     link = column.name in admin.link_columns
 
     def failed() -> Cell:
@@ -332,7 +337,7 @@ def _reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column) -> _Re
                     value = await value
                 if column.boolean:
                     return Cell("", bool(value), link)
-                return _cell(value, None, link)
+                return _cell(value, None, link, zone)
             except Exception:
                 return failed()
 
@@ -340,7 +345,7 @@ def _reader(admin: BoundAdmin, models: Mapping[str, Any], column: Column) -> _Re
 
     async def read_field(adapter: Adapter, row: Any) -> Cell:
         try:
-            return _cell(*_field_value(adapter, models, column, row), link)
+            return _cell(*_field_value(adapter, models, column, row), link, zone)
         except Exception:
             return failed()
 
@@ -371,18 +376,18 @@ def _is_loaded(models: Mapping[str, Any], field: FieldInfo, value: Any) -> bool:
     return value is None or isinstance(value, models[field.relation.target])
 
 
-def _cell(value: Any, field: FieldInfo | None, link: bool) -> Cell:
+def _cell(value: Any, field: FieldInfo | None, link: bool, zone: tzinfo) -> Cell:
     if value is None:
         return Cell(_EMPTY, None, link)
     if isinstance(value, bool):
         return Cell("", value, link)
-    text = _text(value, field)
+    text = _text(value, field, zone)
     if len(text) > _CELL_LIMIT:
         text = text[: _CELL_LIMIT - 1] + "…"
-    return Cell(text, None, link)
+    return Cell(text, None, link, isinstance(value, datetime) and value.tzinfo is not None)
 
 
-def _text(value: Any, field: FieldInfo | None) -> str:
+def _text(value: Any, field: FieldInfo | None, zone: tzinfo) -> str:
     if field is not None and field.choices:
         for choice, label in field.choices:
             if choice == value:
@@ -391,7 +396,7 @@ def _text(value: Any, field: FieldInfo | None) -> str:
         return value.name
     if isinstance(value, datetime):
         if value.tzinfo is not None:
-            value = value.astimezone(UTC)
+            value = value.astimezone(zone)
         return value.strftime("%Y-%m-%d %H:%M")
     if isinstance(value, date):
         return value.isoformat()

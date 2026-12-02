@@ -56,4 +56,5 @@
 <p class="muted">{{ "No history recorded." if page == 1 else "No entries on this page." }}</p>
 {% endfor %}
 {{ history.pages(page, prev_link, next_link) }}
+{{ history.zone_note(entries, zone) }}
 {% endblock %}

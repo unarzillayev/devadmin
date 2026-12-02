@@ -164,6 +164,7 @@ passes the values in.
 | `secret_key` | `str` | required | At least 16 characters. Signs the session, CSRF and message cookies. |
 | `access_flag` | `str` | `"is_superuser"` | Boolean field that must be true to enter the panel. |
 | `title` | `str` | `"devadmin"` | Shown in the page header and the browser tab. |
+| `timezone` | `str` | `"UTC"` | Time zone name from the IANA database, for example `"Asia/Tashkent"`. The panel shows date-times in this zone and reads the date-times typed into forms in it; see below. |
 | `allowed_ips` | `list[str]` | `[]` | Addresses or networks (`"10.0.0.0/8"`) allowed to reach the panel. Empty means no restriction. |
 | `client_ip` | `Callable[[Request], str] \| None` | `None` | Returns the real client address of a request. Without it the panel uses the address of the direct peer. |
 | `login_rate_limiter` | `Callable[[Request, str], Awaitable[bool]] \| None` | `None` | Called with the request and the typed login, stripped of surrounding whitespace and case-folded, before each login attempt. Returning `False` refuses the attempt. |
@@ -185,7 +186,25 @@ lists every problem, one per line, each naming the field, for example
 `AdminConfig.secret_key: must be a string of at least 16 characters` or
 `AdminConfig.access_flag: models.User has no field 'is_staff'`. The checks cover the model and field
 names (the login field must be a string field and the access flag a boolean field), the model lists,
-`groups`, `sensitive_patterns`, `secret_key`, the three numbers, `allowed_ips`, `startup` and `shutdown`.
+`groups`, `sensitive_patterns`, `secret_key`, the three numbers, `allowed_ips`, `timezone`, `startup` and
+`shutdown`.
+
+`timezone` changes how date-times are shown and typed, not how they are stored:
+
+- The value of a date-time field is shown in that zone on list pages, in forms and in history, and so
+  is the time of every history entry. A page that shows such times says once which zone they are in;
+  a form names the zone next to each date-time field.
+- A date-time typed into a form is read as a time in that zone and saved as the same instant. A local
+  time that occurs twice, when the clocks go back, is read as the first of the two, so the second can
+  be kept by an untouched form but not typed in. A local time the clocks skip is refused with an error
+  on the field. An untouched form still writes nothing.
+- History keeps the values as it stored them, with their offset, and converts them only when it shows
+  them, so entries written before a change of `timezone` are shown in the new zone too.
+- Date fields and time fields without a date are not converted; time fields stay in UTC. A stored
+  date-time without a time zone is shown as it is.
+- The name is looked up with Python's `zoneinfo`, which uses the system's time zone database. Where
+  the system has none (Windows, some containers), install the `tzdata` package. `"UTC"` needs no
+  database.
 
 ## Customising a model
 
@@ -249,6 +268,8 @@ another panel, does not leak in. A submodule counts once it is imported, for exa
 
 | Option | Default | Meaning |
 |---|---|---|
+| `label` | made from the class name | Singular name of the model, as in "Add order" and `Order "A-1" was changed.`. |
+| `label_plural` | made from `label` | Plural name, as on the home page, in the sidebar and on the list page. |
 | `list_display` | primary key and up to five scalar fields | Columns. Each entry is a field, a path across foreign keys (`"customer__email"`), or the name of a method on the class that takes the object. Decorate a method with `@display(label=, ordering=, boolean=)`: `ordering` is the path the column sorts by (without it the column is not sortable), `boolean=True` shows a yes/no mark. |
 | `list_display_links` | the first column | Columns that link to the object's page. Each must be in `list_display`. |
 | `search_fields` | `=` primary key, `^` every unique string field | Fields or paths searched by the search box. Prefix `=` for an exact match (string, text, integer, decimal and UUID fields; case-insensitive for text), `^` for starts-with, none for contains; the last two need a string or text field and ignore case. Each word of the query must match at least one field; a quoted phrase counts as one word. |
@@ -262,6 +283,12 @@ another panel, does not leak in. A submodule counts once it is imported, for exa
 | `readonly_fields` | none | Form fields shown but not editable. Each must be in the form. |
 | `actions` | none | Names of methods decorated with `@action` (or such functions). Bulk "Delete selected" is built in and needs no entry. |
 | `transactional` | `False` | Runs an overridden `save_model`, `delete_model` and every action of the class inside one transaction with its history. See [How the panel writes](#how-the-panel-writes). |
+
+Without `label` and `label_plural`, the names come from the class name: `OrderItem` is "Order item" and
+"Order items", `Status` is "Status" and "Statuses". Given only `label`, the plural is made from it the
+same way; given only `label_plural`, the singular still comes from the class name. Both must be
+non-empty strings; surrounding spaces are dropped. A method named `label` or `label_plural` stays a
+list column, as in 0.1.0, and does not set a name.
 
 A `SimpleFilter` subclass sets `title` and `parameter` and implements `lookups(request)`, which returns
 `(value, label)` pairs, and `filters(value)`, which returns a list of
@@ -307,8 +334,8 @@ among its string fields `name`, `title`, `full_name`, `email`, `username`, `code
 `number`, and by `Class #pk` when it has none of them. History stores the name a row had when the
 change was made, so older entries keep the old name.
 
-The home page lists every model once, grouped, with links to add and to open it, next to the ten most
-recent actions. The other pages carry the same groups in a sidebar with a filter box; `/` moves the
+The home page lists every model once, grouped and sorted by plural name, with links to add and to open
+it, next to the ten most recent actions. The other pages carry the same groups in a sidebar with a filter box; `/` moves the
 cursor into it.
 
 ### Validation
@@ -644,7 +671,7 @@ Errors are one line on stderr starting with `error: `, warnings start with `warn
 - On SQLite, Tortoise returns decimals without trailing zeros, so forms and history show `19.5` for a
   stored `19.50`, and history can show exponent form such as `1E+1` for `10.00`. On PostgreSQL,
   Tortoise passes the database's decimal through unchanged, with its stored scale.
-- Dates and times are shown in UTC, in history and in forms.
+- Time fields without a date are shown and typed in UTC; `timezone` applies to date-times only.
 - Nothing deletes history except `purge-history`.
 
 ## Development

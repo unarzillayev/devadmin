@@ -1,10 +1,12 @@
 import asyncio
 import re
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo
 
 import pytest
 from starlette.exceptions import HTTPException
@@ -1162,3 +1164,65 @@ async def test_the_foreign_key_widget_says_what_the_target_searches(make_logged_
     widget = _fk_markup(text, "author")
     assert widget[1] == "autocomplete"
     assert "data-searches" not in widget[0] and "placeholder" not in widget[0]
+
+
+# Display time zone
+
+
+GADGET = "/dev-admin/m/kinds.Gadget"
+
+
+async def test_date_times_are_shown_and_typed_in_the_display_zone(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in(timezone="Asia/Tashkent")
+    gadget = await Gadget.create(code="g", happened_at=datetime(2026, 12, 1, 10, 30, tzinfo=UTC))
+    page = await client.get(f"{GADGET}/{gadget.id}/")
+    assert re.search(
+        r'name="happened_at" value="2026-12-01T15:30:00">\s*<span class="hint">Asia/Tashkent</span>', page.text
+    )
+    assert re.search(r'name="at_time" value="">\s*<span class="hint">UTC</span>', page.text)
+    created = (await Gadget.get(id=gadget.id)).created_at.astimezone(ZoneInfo("Asia/Tashkent"))
+    shown = created.replace(tzinfo=None).isoformat(timespec="milliseconds" if created.microsecond // 1000 else "seconds")
+    assert f"{shown} Asia/Tashkent</div>" in page.text
+    response = await post_form(client, f"{GADGET}/{gadget.id}/", {**rendered_form(page), "happened_at": "2026-12-01T16:45"})
+    assert response.status_code == 303
+    assert (await Gadget.get(id=gadget.id)).happened_at == datetime(2026, 12, 1, 11, 45, tzinfo=UTC)
+    (entry,) = await _history(adapter, "kinds.Gadget", gadget.id)
+    assert entry.changes[0].changes["happened_at"] == {
+        "old": "2026-12-01T10:30:00+00:00", "new": "2026-12-01T11:45:00+00:00"
+    }
+
+
+@pytest.mark.parametrize("moment", [
+    datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+    datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
+    datetime(2026, 10, 25, 1, 0, 0, 250000, tzinfo=UTC),
+    datetime(2026, 3, 29, 1, 0, tzinfo=UTC),
+])
+async def test_an_untouched_save_writes_nothing_across_daylight_saving_changes(make_kinds_logged_in, adapter, moment):
+    client = make_kinds_logged_in(timezone="Europe/Berlin")
+    gadget = await Gadget.create(code="g", happened_at=moment)
+    form = rendered_form(await client.get(f"{GADGET}/{gadget.id}/"))
+    for submitted in (form, {**form, "happened_at": form["happened_at"].removesuffix(":00")}):
+        response = await post_form(client, f"{GADGET}/{gadget.id}/", submitted)
+        assert response.status_code == 303
+    assert await adapter.history.recent(0, 10) == []
+    assert (await Gadget.get(id=gadget.id)).happened_at == moment
+
+
+async def test_a_time_the_clocks_skip_is_refused_by_the_form(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in(timezone="Europe/Berlin")
+    gadget = await Gadget.create(code="g")
+    page = await client.get(f"{GADGET}/{gadget.id}/")
+    response = await post_form(client, f"{GADGET}/{gadget.id}/", {**rendered_form(page), "happened_at": "2026-03-29T02:30"})
+    assert response.status_code == 400
+    assert "This time does not exist in Europe/Berlin: the clocks skip it." in response.text
+    assert (await Gadget.get(id=gadget.id)).happened_at is None
+
+
+async def test_a_new_object_reads_its_date_time_in_the_display_zone(make_kinds_logged_in):
+    client = make_kinds_logged_in(timezone="Asia/Tashkent")
+    page = await client.get(f"{GADGET}/add")
+    assert re.search(r'name="happened_at" value="">\s*<span class="hint">Asia/Tashkent</span>', page.text)
+    response = await post_form(client, f"{GADGET}/add", {**rendered_form(page), "code": "new", "happened_at": "2026-12-01T05:00"})
+    assert response.status_code == 303
+    assert (await Gadget.get(code="new")).happened_at == datetime(2026, 12, 1, 0, 0, tzinfo=UTC)

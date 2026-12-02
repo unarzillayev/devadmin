@@ -1,6 +1,8 @@
 import pytest
 
 import importlib
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from devadmin import AdminConfig, ConfigError, ModelAdmin, SimpleFilter, action, display
 from devadmin.adapters.base import FieldInfo, ModelInfo, Relation
@@ -1096,3 +1098,100 @@ def test_an_override_that_fails_for_another_reason_keeps_its_message(db, make_si
         "BrokenAdmin: could not be instantiated (RuntimeError: " + ("first line " + "x" * 200)[:100] + ")",
         "SilentAdmin: could not be instantiated (LookupError)",
     ]
+
+
+def _book_admin(**attrs) -> dict:
+    return {"models.Book": type("BookAdmin", (ModelAdmin,), attrs)}
+
+
+def test_labels_replace_the_names_derived_from_the_class(db, make_site):
+    book = make_site(overrides=_book_admin(label="Volume", label_plural="Library")).get("models.Book")
+    assert (book.label, book.label_plural) == ("Volume", "Library")
+
+
+def test_a_label_alone_gives_its_own_plural(db, make_site):
+    book = make_site(overrides=_book_admin(label=" Prohibited product ")).get("models.Book")
+    assert (book.label, book.label_plural) == ("Prohibited product", "Prohibited products")
+
+
+def test_a_plural_label_alone_keeps_the_singular_from_the_class(db, make_site):
+    book = make_site(overrides=_book_admin(label_plural="Library")).get("models.Book")
+    assert (book.label, book.label_plural) == ("Book", "Library")
+
+
+@pytest.mark.parametrize("attrs, expected", [
+    ({"label": ""}, ["BookAdmin.label: must be a non-empty string"]),
+    ({"label": "   "}, ["BookAdmin.label: must be a non-empty string"]),
+    ({"label": 3}, ["BookAdmin.label: must be a non-empty string"]),
+    ({"label_plural": "\t"}, ["BookAdmin.label_plural: must be a non-empty string"]),
+    ({"label_plural": ["Books"]}, ["BookAdmin.label_plural: must be a non-empty string"]),
+    (
+        {"label": None, "label_plural": ""},
+        ["BookAdmin.label_plural: must be a non-empty string"],
+    ),
+    (
+        {"label": "", "label_plural": None},
+        ["BookAdmin.label: must be a non-empty string"],
+    ),
+])
+def test_labels_must_be_non_empty_strings(db, make_site, attrs, expected):
+    assert _override_errors(make_site, "models.Book", attrs) == expected
+
+
+def test_a_shared_class_names_the_model_in_a_label_error(db, make_site):
+    shared = type("SharedAdmin", (ModelAdmin,), {"label": ""})
+    errors = _errors(make_site, overrides={"models.Book": shared, "models.Tag": shared})
+    assert errors == [
+        "SharedAdmin.label: [models.Book] must be a non-empty string",
+        "SharedAdmin.label: [models.Tag] must be a non-empty string",
+    ]
+
+
+def test_groups_order_models_by_their_plural_label(db, make_site):
+    site = make_site(overrides=_book_admin(label_plural="Volumes"))
+    models = dict(site.groups(None))["Models"]
+    assert [admin.label_plural for admin in models] == [
+        "Accounts", "Authors", "Publishers", "Reviews", "Tags", "Volumes",
+    ]
+
+
+def test_the_time_zone_is_utc_by_default(db, site):
+    assert site.zone_name == "UTC"
+    assert datetime(2026, 1, 1, tzinfo=timezone.utc).astimezone(site.zone).utcoffset() == timedelta(0)
+
+
+def test_the_time_zone_is_read_when_the_registry_is_built(db, make_site):
+    site = make_site(timezone="Asia/Tashkent")
+    assert site.zone_name == "Asia/Tashkent" and site.zone == ZoneInfo("Asia/Tashkent")
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("Mars/Olympus", "AdminConfig.timezone: unknown time zone 'Mars/Olympus'"),
+    ("", "AdminConfig.timezone: unknown time zone ''"),
+    ("/etc/localtime", "AdminConfig.timezone: unknown time zone '/etc/localtime'"),
+    ("../zoneinfo/UTC", "AdminConfig.timezone: unknown time zone '../zoneinfo/UTC'"),
+    (None, "AdminConfig.timezone: must be a string, a time zone name such as 'Asia/Tashkent'"),
+    (5, "AdminConfig.timezone: must be a string, a time zone name such as 'Asia/Tashkent'"),
+])
+def test_an_unknown_time_zone_stops_startup(db, make_site, value, expected):
+    assert _errors(make_site, timezone=value) == [expected]
+
+
+def test_a_method_named_label_stays_a_column(db, make_site):
+    class ColumnAdmin(ModelAdmin):
+        list_display = ["title", "label", "label_plural"]
+
+        def label(self, obj):
+            return obj.title.upper()
+
+        def label_plural(self, obj):
+            return obj.title.lower()
+
+    book = make_site(overrides={"models.Book": ColumnAdmin}).get("models.Book")
+    assert [c.kind for c in book.list_columns] == ["field", "method", "method"]
+    assert (book.label, book.label_plural) == ("Book", "Books")
+
+
+def test_the_label_option_is_not_a_column(db, make_site):
+    errors = _override_errors(make_site, "models.Book", {"label": "Volume", "list_display": ["title", "label"]})
+    assert errors == ["BookAdmin.list_display: 'label' is not a field, a path or a method of BookAdmin"]

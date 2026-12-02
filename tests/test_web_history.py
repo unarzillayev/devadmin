@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import re
+from datetime import UTC, datetime
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import quote
@@ -10,6 +11,7 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 
 from devadmin import ModelAdmin
 from devadmin.adapters.base import FieldInfo, FieldType
+from devadmin.adapters.tortoise.models import DevadminAction
 from devadmin.history.records import ActionRecord, ChangeRecord
 from devadmin.history.render import DiffRow, printable_line, printable_text, render_change
 from tests.app.admin import BookAdmin, BookAdminWithPublish
@@ -1061,3 +1063,56 @@ def test_render_module_is_listed_as_a_core_module():
     from tests.test_contract import CORE_MODULES
 
     assert "devadmin.history.render" in CORE_MODULES
+
+
+# Display time zone
+
+
+async def _timed_entry(adapter, book, moment):
+    change = _change(
+        changes={"published_on": {"old": None, "new": "2026-12-01"}, "seen_at": {"old": None, "new": "2026-12-01T10:30:00+00:00"}},
+        field_labels={
+            "published_on": {"label": "Published on", "type": "date"},
+            "seen_at": {"label": "Seen at", "type": "datetime"},
+        },
+        pk=str(book.id),
+    )
+    action_id = await _insert(adapter, [change], summary="timed")
+    await DevadminAction.filter(id=action_id).update(created_at=moment)
+
+
+async def test_history_shows_times_in_the_display_zone(make_logged_in, book, adapter):
+    await _timed_entry(adapter, book, datetime(2026, 12, 1, 22, 30, tzinfo=UTC))
+    client = make_logged_in(timezone="Asia/Tashkent")
+    page = await client.get(f"{BOOK}/{book.id}/history")
+    (entry,) = entries_of(page)
+    assert entry["entry-date"] == "2026-12-02 03:30" and entry["datetime"] == "2026-12-02T03:30:00+05:00"
+    assert _rows(entry)["Published on"] == ["-", "2026-12-01"]
+    assert _rows(entry)["Seen at (removed)"] == ["-", "2026-12-01T15:30:00+05:00"]
+    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+
+
+async def test_recent_actions_show_times_in_the_display_zone(make_logged_in, book, adapter):
+    await _timed_entry(adapter, book, datetime(2026, 12, 1, 22, 30, tzinfo=UTC))
+    client = make_logged_in(timezone="Asia/Tashkent")
+    page = await client.get(RECENT)
+    (entry,) = entries_of(page)
+    assert entry["entry-date"] == "2026-12-02 03:30" and entry["datetime"] == "2026-12-02T03:30:00+05:00"
+    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+    home = await client.get("/dev-admin/")
+    assert '<time datetime="2026-12-02T03:30:00+05:00">2026-12-02 03:30</time>' in home.text
+    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in home.text
+
+
+async def test_pages_without_times_name_no_zone(make_logged_in, book):
+    client = make_logged_in(timezone="Asia/Tashkent")
+    assert "zone-note" not in (await client.get(f"{BOOK}/{book.id}/history")).text
+    assert "zone-note" not in (await client.get(RECENT)).text
+    assert "zone-note" not in (await client.get("/dev-admin/")).text
+
+
+async def test_the_default_zone_is_named_utc(logged_in, book):
+    await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    page = await logged_in.get(f"{BOOK}/{book.id}/history")
+    assert entries_of(page)[0]["datetime"].endswith("+00:00")
+    assert '<p class="zone-note">Times are in UTC.</p>' in page.text

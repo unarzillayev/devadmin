@@ -18,6 +18,7 @@ class AdminConfig:
     secret_key: str
     access_flag: str = "is_superuser"
     title: str = "devadmin"
+    timezone: str = "UTC"
     allowed_ips: list[str] = field(default_factory=list)
     client_ip: "Callable[[Request], str] | None" = None
     login_rate_limiter: "Callable[[Request, str], Awaitable[bool]] | None" = None

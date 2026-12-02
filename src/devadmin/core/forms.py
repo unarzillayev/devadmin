@@ -4,7 +4,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, tzinfo
 from decimal import Decimal
 from enum import Enum
 from typing import Any, NamedTuple
@@ -158,16 +158,25 @@ def _time(field: FieldInfo, text: str) -> time:
         raise ValueError("Enter a valid time.") from None
 
 
-def _datetime(field: FieldInfo, text: str) -> datetime:
+def _datetime(field: FieldInfo, text: str, zone: tzinfo = UTC) -> datetime:
     if not _DATETIME.fullmatch(text):
         raise ValueError("Enter a valid date and time.")
     try:
         value = datetime.fromisoformat(text)
         if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
+            moment = value.replace(tzinfo=zone).astimezone(UTC)
+            skipped = moment.astimezone(zone).replace(tzinfo=None) != value
+        else:
+            moment, skipped = value.astimezone(UTC), False
     except (ValueError, OverflowError):
         raise ValueError("Enter a valid date and time.") from None
+    if skipped:
+        raise ValueError(f"This time does not exist in {_zone_name(zone)}: the clocks skip it.")
+    return moment
+
+
+def _zone_name(zone: tzinfo) -> str:
+    return getattr(zone, "key", None) or str(zone)
 
 
 def _enum(field: FieldInfo, text: str) -> Any:
@@ -259,10 +268,10 @@ def _time_text(value: time) -> str:
     return clock.isoformat(timespec=_timespec(clock))
 
 
-def _datetime_text(value: datetime) -> str:
+def _datetime_text(value: datetime, zone: tzinfo = UTC) -> str:
     if value.tzinfo is not None:
         try:
-            value = value.astimezone(UTC)
+            value = value.astimezone(zone)
         except OverflowError:
             pass
     moment = value.replace(tzinfo=None)
@@ -327,7 +336,7 @@ def _blank(field: FieldInfo, raw: str | None) -> bool:
     return raw.strip() == ""
 
 
-def parse_field(field: FieldInfo, raw: str | None) -> Any:
+def parse_field(field: FieldInfo, raw: str | None, zone: tzinfo = UTC) -> Any:
     if raw is not None and len(raw) > MAX_VALUE_LENGTH:
         raise ValueError("Value is too long.")
     if field.type is FieldType.BOOL:
@@ -347,6 +356,8 @@ def parse_field(field: FieldInfo, raw: str | None) -> Any:
         text = raw
     else:
         text = raw.strip()
+    if field.type is FieldType.DATETIME:
+        return _datetime(field, text, zone)
     return parse(field, text)
 
 
@@ -389,20 +400,23 @@ def _line_endings(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _unchanged(info: FieldInfo, submitted: str, initial: str) -> bool:
+def _unchanged(info: FieldInfo, submitted: str, initial: str, zone: tzinfo) -> bool:
     if _line_endings(submitted) == _line_endings(initial):
         return True
     try:
-        initial_value = parse_field(info, initial)
-        if info.type is not FieldType.JSON and _value_text(info, initial_value) != initial:
+        initial_value = parse_field(info, initial, zone)
+        if info.type is not FieldType.JSON and _value_text(info, initial_value, zone) != initial:
             return False
-        return _same_value(info, parse_field(info, submitted), initial_value)
+        return _same_value(info, parse_field(info, submitted, zone), initial_value)
     except ValueError:
         return False
 
 
 def parse_form(
-    fields: list[FormField], submitted: Mapping[str, str], initial: Mapping[str, str] | None = None
+    fields: list[FormField],
+    submitted: Mapping[str, str],
+    initial: Mapping[str, str] | None = None,
+    zone: tzinfo = UTC,
 ) -> FormResult:
     result = FormResult(data={}, errors={}, raw={})
     for field in fields:
@@ -425,10 +439,10 @@ def parse_form(
             if info.pk and _blank(info, raw):
                 result.errors[name] = REQUIRED
                 continue
-        elif initial is not None and _unchanged(info, raw or "", initial.get(name, "")):
+        elif initial is not None and _unchanged(info, raw or "", initial.get(name, ""), zone):
             continue
         try:
-            result.data[name] = parse_field(info, raw)
+            result.data[name] = parse_field(info, raw, zone)
         except ValueError as exc:
             result.errors[name] = str(exc)
     return result
@@ -448,12 +462,14 @@ def resolve_fk_values(
             result.errors[name] = INVALID_CHOICE
 
 
-def _value_text(info: FieldInfo, value: Any) -> str:
+def _value_text(info: FieldInfo, value: Any, zone: tzinfo = UTC) -> str:
     if value is None:
         return ""
     if info.type is FieldType.BOOL and info.nullable:
         return "1" if value else "0"
     try:
+        if info.type is FieldType.DATETIME:
+            return _datetime_text(value, zone)
         return _KINDS[info.type].text(value)
     except Exception:
         pass
@@ -463,7 +479,7 @@ def _value_text(info: FieldInfo, value: Any) -> str:
         return ""
 
 
-def initial_values(fields: list[FormField], raw_row: dict[str, Any]) -> dict[str, str]:
+def initial_values(fields: list[FormField], raw_row: dict[str, Any], zone: tzinfo = UTC) -> dict[str, str]:
     values = {}
     for field in fields:
         info = field.info
@@ -471,5 +487,5 @@ def initial_values(fields: list[FormField], raw_row: dict[str, Any]) -> dict[str
             value = info.default
         else:
             value = raw_row.get(info.column)
-        values[info.name] = _value_text(info, value)
+        values[info.name] = _value_text(info, value, zone)
     return values

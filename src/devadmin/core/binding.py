@@ -1,5 +1,6 @@
 import difflib
 import inspect
+import re
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field as dataclass_field
@@ -32,12 +33,14 @@ _HOOKS = (
     "delete_model",
 )
 _WRITE_PERMISSIONS = ("has_add_permission", "has_change_permission", "has_delete_permission")
+_LABEL_OPTIONS = ("label", "label_plural")
 _MISSING = object()
 _SEARCH_MODES: dict[str, Literal["exact", "startswith", "contains"]] = {
     "=": "exact",
     "^": "startswith",
     "": "contains",
 }
+_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,19 @@ class BoundAdmin:
     fieldset_collapsed: list[bool] | None = None
 
 
+def model_label(name: str) -> str:
+    first, *rest = _WORD_BREAK.sub(" ", name).split(" ")
+    return " ".join([first, *(word if len(word) > 1 and word.isupper() else word.lower() for word in rest)])
+
+
+def plural_label(label: str) -> str:
+    if label.endswith(("s", "x", "z", "ch", "sh")):
+        return label + "es"
+    if label.endswith("y") and len(label) > 1 and label[-2].lower() not in "aeiou":
+        return label[:-1] + "ies"
+    return label + "s"
+
+
 def list_problem(value: Any, items: str = "strings") -> str:
     if isinstance(value, str):
         return f"must be a list, not a string; write a single entry as [{value!r}]"
@@ -112,12 +128,11 @@ def bind_admin(
     *,
     read_only: bool,
     group: str,
-    label: str,
-    label_plural: str,
     shared: bool = False,
 ) -> BoundAdmin:
     binder = _Binder(info, schema, sensitive, options, errors, shared)
     binder.check_unknown_options()
+    label, label_plural = binder.labels(info.name)
     broken_hooks = binder.check_hooks()
     columns = binder.columns()
     link_columns = binder.links(columns)
@@ -247,11 +262,26 @@ class _Binder:
                 hint = f" (did you mean {close[0]!r}?)" if close else ""
                 self.error(name, f"not a supported option{hint}; prefix helper constants with an underscore")
 
+    def labels(self, name: str) -> tuple[str, str]:
+        label = self.label_option("label")
+        plural = self.label_option("label_plural")
+        singular = model_label(name) if label is None else label
+        return singular, plural_label(singular) if plural is None else plural
+
+    def label_option(self, option: str) -> str | None:
+        value = inspect.getattr_static(self.options, option)
+        if value is None or _is_method(value):
+            return None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        self.error(option, "must be a non-empty string")
+        return None
+
     def check_hooks(self) -> set[str]:
         broken = set()
         for hook in _HOOKS:
             value = inspect.getattr_static(self.options, hook)
-            if callable(value) or isinstance(value, (staticmethod, classmethod)):
+            if _is_method(value):
                 continue
             self.error(hook, f"must be a method, not a {type(value).__name__}")
             broken.add(hook)
@@ -313,7 +343,7 @@ class _Binder:
 
     def method(self, name: str) -> Callable[..., Any] | None:
         static = _MISSING
-        if not name.startswith("_") and not hasattr(ModelAdmin, name):
+        if not name.startswith("_") and (not hasattr(ModelAdmin, name) or name in _LABEL_OPTIONS):
             static = inspect.getattr_static(self.options, name, _MISSING)
         if static is _MISSING:
             self.error("list_display", f"{name!r} is not a field, a path or a method of {self.owner}")
@@ -591,6 +621,10 @@ class _Binder:
             handler = types.MethodType(function, self.options)
         transactional = bool(meta.transactional or self.options.transactional)
         return ActionSpec(name, meta.description, meta.confirm, meta.permission, transactional, handler)
+
+
+def _is_method(value: Any) -> bool:
+    return callable(value) or isinstance(value, (staticmethod, classmethod))
 
 
 def _non_empty_str(value: Any) -> bool:

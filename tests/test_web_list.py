@@ -1,6 +1,7 @@
 import hashlib
 import re
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from decimal import Decimal
 from html import unescape
@@ -16,8 +17,9 @@ from devadmin.adapters.base import Filter
 from devadmin.auth import SESSION_COOKIE, Session, SessionSigner, new_session, password_fingerprint
 from devadmin.web.deps import nav_groups, url
 from tests.app.admin import BookAdmin
+from tests.app.kinds import Gadget
 from tests.app.models import Account, Author, Book, Status
-from tests.conftest import csrf_of, login, post_form
+from tests.conftest import csrf_of, form_of, login, post_form
 
 SECURITY_HEADERS = {
     "cache-control": "no-store",
@@ -1192,3 +1194,53 @@ async def test_pagination_links_read_previous_and_next(make_logged_in, author_wi
 async def test_a_sorted_empty_table_is_still_called_empty(logged_in):
     page = await logged_in.get("/dev-admin/m/models.Book/?o=1")
     assert page.status_code == 200 and _empty_text(page.text) == "This table is empty."
+
+
+class LabelledBookAdmin(BookAdmin):
+    label = "Volume"
+    label_plural = "Shelf volumes"
+
+
+async def test_labels_name_the_model_on_every_page(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": LabelledBookAdmin})
+    home = unescape((await client.get("/dev-admin/")).text)
+    assert ">Shelf volumes</a>" in home and ">Books<" not in home
+    listing = unescape((await client.get("/dev-admin/m/models.Book/")).text)
+    assert "<title>Shelf volumes · devadmin</title>" in listing
+    assert '<span class="nav-label">Shelf volumes</span>' in listing
+    assert "<span>Shelf volumes</span></nav>" in listing and "<h1>Shelf volumes" in listing
+    assert ">Add volume</a>" in listing and 'aria-label="Search shelf volumes"' in listing
+    assert '<option value="delete_selected">Delete selected shelf volumes</option>' in listing
+    change = unescape((await client.get(f"/dev-admin/m/models.Book/{book.id}/")).text)
+    assert "<h1>Change volume" in change and '/m/models.Book/">Shelf volumes</a>' in change
+    assert "<h1>Add volume" in unescape((await client.get("/dev-admin/m/models.Book/add")).text)
+    saved = await post_form(client, f"/dev-admin/m/models.Book/{book.id}/", {**form_of(book), "title": "New"})
+    page = unescape((await client.get(saved.headers["location"])).text)
+    assert '<p class="flash" role="status">Volume "New" was changed.</p>' in page
+    delete = unescape((await client.get(f"/dev-admin/m/models.Book/{book.id}/delete")).text)
+    assert "<h1>Delete volume</h1>" in delete and 'delete the volume "New"?' in delete
+    history = unescape((await client.get(f"/dev-admin/m/models.Book/{book.id}/history")).text)
+    assert "History of volume New" in history and "Open this volume" in history
+    recent = unescape((await client.get("/dev-admin/history")).text)
+    assert '<span class="model">Volume</span>' in recent
+    home = unescape((await client.get("/dev-admin/")).text)
+    assert '<span class="model">Volume</span>' in home
+
+
+async def test_a_plural_label_shows_in_the_related_rows_of_a_delete(make_logged_in, author_with_books_and_reviews):
+    client = make_logged_in(overrides={"models.Book": LabelledBookAdmin})
+    page = unescape((await client.get(f"/dev-admin/m/models.Author/{author_with_books_and_reviews.id}/delete")).text)
+    assert "<h3>Shelf volumes (3)</h3>" in page
+
+
+async def test_a_list_with_date_times_names_the_display_zone(make_kinds_logged_in):
+    class GadgetAdmin(ModelAdmin):
+        list_display = ["code", "happened_at"]
+
+    client = make_kinds_logged_in(overrides={"kinds.Gadget": GadgetAdmin}, timezone="Asia/Tashkent")
+    await Gadget.create(code="g", happened_at=datetime(2026, 12, 1, 22, 5, tzinfo=UTC))
+    page = await client.get("/dev-admin/m/kinds.Gadget/")
+    assert "<td>2026-12-02 03:05</td>" in page.text
+    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+    plain = await client.get("/dev-admin/m/models.Book/")
+    assert "zone-note" not in plain.text
