@@ -1,11 +1,27 @@
 {% extends "base.html" %}
+{% macro group_lists(groups, references) -%}
+{% for group in groups %}
+<div class="related-group">
+  <h3>{{ group.label }}</h3>
+  <ul>{% for text in group.texts %}<li>{{ text }}</li>
+  {% endfor %}</ul>
+</div>
+{% endfor %}
+{% if references %}
+<div class="related-group">
+  <h3>References to them that were cleared</h3>
+  <ul>{% for reference in references %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
+  {% endfor %}</ul>
+</div>
+{% endif %}
+{%- endmacro %}
 {% block title %}Restore · {{ object_text }}{% endblock %}
 {% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ object_text }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ history_link }}">History</a> <span class="crumb-sep" aria-hidden="true"></span> <span>Restore</span>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Restore {{ admin.label|lower }} {{ object_text }}</h1>
 </div>
-<p>Action #{{ action_id }} of {{ when }} by {{ actor }} deleted this {{ admin.label|lower }}. Restoring creates it again with its original key, {{ object_key }}, and the values stored when it was deleted.</p>
+<p>Action #{{ action_id }} of {{ when }} by {{ actor }} deleted this {{ admin.label|lower }}. Restoring creates it again with its original key, {{ object_key }}, and the values stored when it was deleted, including values of fields the add form does not let you set. Values that were never stored are not taken from anywhere else.</p>
 {% for section in sections %}
 <div class="form-errors" role="alert"><p>{{ section.title }}</p>{% if section.items %}<ul class="undo-problems">{% for item in section.items %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}</div>
 {% endfor %}
@@ -20,37 +36,33 @@
 </table>
 </div>
 {% if links_note %}<p class="notice">Many-to-many links are not recorded in the history, so they are not restored.</p>{% endif %}
-{% if has_related %}
+{% if has_closure %}
 <section class="related">
-  <h2>Changed by the same action</h2>
-  {% for group in related_groups %}
-  <div class="related-group">
-    <h3>{{ group.label }}</h3>
-    <ul>{% for text in group.texts %}<li>{{ text }}</li>
-    {% endfor %}</ul>
-  </div>
-  {% endfor %}
-  {% if references %}
-  <div class="related-group">
-    <h3>References that were cleared</h3>
-    <ul>{% for reference in references %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
-    {% endfor %}</ul>
-  </div>
-  {% endif %}
+  <h2>Removed with it</h2>
+  {{ group_lists(closure_groups, closure_references) }}
 </section>
-{% else %}
-<p class="muted">No other rows were changed by that action.</p>
 {% endif %}
+{% if has_others %}
+<section class="related">
+  <h2>Deleted by the same action, independently of it</h2>
+  {{ group_lists(other_groups, other_references) }}
+</section>
+{% endif %}
+{% if unstored_references %}
+<section class="related">
+  <h2>Cleared references that cannot be put back</h2>
+  <div class="related-group">
+    <ul>{% for reference in unstored_references %}<li>{{ reference.text }} <span class="muted">({{ reference.note }})</span></li>
+    {% endfor %}</ul>
+  </div>
+</section>
+{% endif %}
+{% if not has_closure and not has_others %}<p class="muted">No other rows were changed by that action.</p>{% endif %}
 {% if can_submit %}
 <form class="form undo-form" method="post" action="{{ action }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-{% if asked %}
-<fieldset class="group-fields">
-<legend>Values that were not stored</legend>
-{% for field in asked %}{% include "_field.html" %}{% endfor %}
-</fieldset>
-{% endif %}
-{% if has_related %}<div class="control check undo-related"><input type="checkbox" id="field-_related" name="_related" value="1"{% if with_related %} checked{% endif %}> <label for="field-_related">{{ related_text }}</label></div>{% endif %}
+{% if has_closure %}<div class="control check undo-related"><input type="checkbox" id="field-_related" name="_related" value="1"{% if with_closure %} checked{% endif %}> <label for="field-_related">{{ closure_text }}</label></div>{% endif %}
+{% if has_others %}<div class="control check undo-related"><input type="checkbox" id="field-_others" name="_others" value="1"{% if with_others %} checked{% endif %}> <label for="field-_others">{{ others_text }}</label></div>{% endif %}
 <div class="delete-form">
   <button type="submit" class="button primary">Yes, restore</button>
   <a class="button" href="{{ history_link }}">Cancel</a>

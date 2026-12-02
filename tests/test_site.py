@@ -856,6 +856,9 @@ class FakeAdapter:
     async def restore(self, model, data):
         raise NotImplementedError
 
+    async def set_if(self, model, pk, field, expected, value):
+        raise NotImplementedError
+
 
 def _fake_site(overrides=None) -> Site:
     config = AdminConfig(

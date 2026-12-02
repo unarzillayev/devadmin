@@ -365,10 +365,6 @@ def parse_field(field: FieldInfo, raw: str | None, zone: tzinfo = UTC) -> Any:
     return parse(field, text)
 
 
-def writable_field(info: FieldInfo, is_new: bool = False) -> FormField:
-    return FormField(info=info, widget=_widget(info), readonly=False, is_new=is_new)
-
-
 def form_fields(admin: BoundAdmin, sensitive: set[str], *, is_new: bool, view_only: bool) -> list[FormField]:
     by_name = {info.name: info for info in admin.fields}
     hidden = set(sensitive) | admin.sensitive
@@ -537,6 +533,74 @@ def _stored_text(info: FieldInfo, stored: Any) -> str:
     if kind in (FieldType.STR, FieldType.TEXT, FieldType.UUID):
         return _string(stored)
     raise ValueError(kind)
+
+
+def stored_value(info: FieldInfo, stored: Any, convert: Callable[[FieldInfo, str], Any] | None = None) -> Any:
+    if stored is None:
+        if info.nullable:
+            return None
+        raise ValueError(REQUIRED)
+    kind = info.type
+    if kind in _STRINGS:
+        if not isinstance(stored, str):
+            raise ValueError(UNREADABLE)
+        if len(stored) > MAX_VALUE_LENGTH:
+            raise ValueError("Value is too long.")
+        return _str(info, stored) if kind is FieldType.STR else _text(info, stored)
+    if kind is FieldType.BOOL:
+        if not isinstance(stored, bool):
+            raise ValueError(UNREADABLE)
+        return stored
+    if kind is FieldType.DATETIME:
+        return _stored_moment(stored)
+    text = stored_text(info, stored)
+    if kind is FieldType.FK:
+        key = _key(info, text)
+        if convert is None:
+            return key
+        try:
+            return convert(info, key)
+        except ValueError:
+            raise ValueError(INVALID_CHOICE) from None
+    if kind is FieldType.JSON:
+        return _json(info, text)
+    parse = _KINDS[kind].parse
+    if parse is None:
+        raise ValueError("This field cannot be edited.")
+    return parse(info, text)
+
+
+def _stored_moment(stored: Any) -> datetime:
+    try:
+        value = datetime.fromisoformat(_string(stored))
+        return value if value.utcoffset() is None else value.astimezone(UTC)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(UNREADABLE) from None
+
+
+def _plain_value(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else value
+
+
+def same_value(info: FieldInfo, first: Any, second: Any) -> bool:
+    first, second = _plain_value(first), _plain_value(second)
+    if first is None or second is None:
+        return first is None and second is None
+    kind = info.type
+    if kind is FieldType.JSON:
+        return _same_value(info, first, second)
+    if kind is FieldType.DATETIME and isinstance(first, datetime) and isinstance(second, datetime):
+        if (first.utcoffset() is None) == (second.utcoffset() is None):
+            return first == second
+        return False
+    if kind is FieldType.TIME and isinstance(first, time) and isinstance(second, time):
+        return _time_text(first) == _time_text(second)
+    if kind in (FieldType.INT, FieldType.DECIMAL, FieldType.FLOAT):
+        numbers = (int, float, Decimal)
+        if isinstance(first, bool) or isinstance(second, bool):
+            return False
+        return isinstance(first, numbers) and isinstance(second, numbers) and first == second
+    return type(first) is type(second) and first == second
 
 
 def _string(value: Any) -> str:

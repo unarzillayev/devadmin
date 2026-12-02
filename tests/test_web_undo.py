@@ -1,10 +1,12 @@
 import re
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from html import unescape
 
 import pytest
 from tortoise import connections
+from tortoise.transactions import in_transaction
 
 from devadmin import ModelAdmin
 from devadmin.adapters.base import Filter
@@ -352,8 +354,9 @@ async def test_restore_brings_back_cascaded_rows_and_cleared_references(logged_i
     path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
     page = await logged_in.get(path)
     text = _text(page)
-    assert "Also restore the 3 rows removed with it and put back the 2 references that were cleared" in text
+    assert "Also restore the 3 rows removed with it and put back the 2 references to them that were cleared" in text
     assert 'name="_related" value="1" checked' in page.text and "Books (3)" in text
+    assert "_others" not in page.text and "Removed with it" in text
     response = await post_form(logged_in, path, {"_related": "1"})
     assert response.status_code == 303, response.text
     assert await Author.filter(id=author.id).exists()
@@ -386,9 +389,13 @@ async def test_a_cascaded_row_alone_needs_its_parent(logged_in, author_with_book
     page = await logged_in.get(_undo(BOOK, book_id, deleted.action_id, "restore"))
     text = _text(page)
     assert f"The row it refers to (#{author.id}) does not exist. It was deleted by the same action" in text
+    assert "Also restore the 3 other rows that action deleted independently of this one" in text
+    assert 'name="_others" value="1" checked' in page.text
     response = await post_form(logged_in, _undo(BOOK, book_id, deleted.action_id, "restore"), {})
     assert response.status_code == 400 and "Nothing was restored:" in response.text
     response = await post_form(logged_in, _undo(BOOK, book_id, deleted.action_id, "restore"), {"_related": "1"})
+    assert response.status_code == 400 and not await Book.filter(id=book_id).exists()
+    response = await post_form(logged_in, _undo(BOOK, book_id, deleted.action_id, "restore"), {"_related": "1", "_others": "1"})
     assert response.status_code == 303
     assert await Author.filter(id=author.id).exists() and await Book.filter(author_id=author.id).count() == 3
 
@@ -403,7 +410,7 @@ async def test_a_self_referencing_tree_is_restored_parents_first(make_kinds_logg
     await looped.save()
     await _delete(client, "/dev-admin/m/kinds.Node", root.id)
     deleted = await _latest(adapter)
-    response = await post_form(client, _undo("/dev-admin/m/kinds.Node", leaf.id, deleted.action_id, "restore"), {"_related": "1"})
+    response = await post_form(client, _undo("/dev-admin/m/kinds.Node", leaf.id, deleted.action_id, "restore"), {"_others": "1"})
     assert response.status_code == 303, response.text
     rows = {node.id: (node.name, node.parent_id) for node in await Node.all()}
     assert rows == {
@@ -433,16 +440,32 @@ async def test_rows_that_refer_to_each_other_are_restored(make_kinds_logged_in, 
     }
 
 
-async def test_restore_is_refused_when_the_key_exists_again(logged_in, book, author, adapter):
+async def test_restore_of_a_key_that_exists_again_is_404(logged_in, book, author, adapter):
     await _delete(logged_in, BOOK, book.id)
     deleted = await _latest(adapter)
     await Book.create(id=book.id, title="Again", isbn="7", price=1, status="draft", author=author)
     path = _undo(BOOK, book.id, deleted.action_id, "restore")
-    page = await logged_in.get(path)
-    assert f"A row with the key {book.id} exists again." in _text(page) and "Yes, restore" not in page.text
-    response = await post_form(logged_in, path, {})
-    assert response.status_code == 400 and (await Book.get(id=book.id)).title == "Again"
+    assert (await logged_in.get(path)).status_code == 404
+    assert (await post_form(logged_in, path, {})).status_code == 404
+    assert (await Book.get(id=book.id)).title == "Again"
     assert (await _latest(adapter)).action_id == deleted.action_id
+
+
+async def test_a_related_row_whose_key_exists_again_refuses_the_related_restore(
+    logged_in, author_with_books_and_reviews, adapter
+):
+    author = author_with_books_and_reviews
+    book = await Book.filter(author_id=author.id).order_by("id").first()
+    await _delete(logged_in, AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    other = await Author.create(name="Other")
+    await Book.create(id=book.id, title="Again", isbn="again", price=1, status="draft", author=other)
+    path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
+    page = await logged_in.get(path)
+    assert f"A row with the key {book.id} exists again." in _text(page)
+    assert 'name="_related" value="1">' in page.text
+    assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 400
+    assert (await post_form(logged_in, path, {})).status_code == 303
 
 
 async def test_restore_is_refused_when_a_unique_value_is_taken(logged_in, book, author, adapter):
@@ -503,7 +526,10 @@ async def test_sensitive_fields_get_their_default_or_stay_empty(logged_in, adapt
     assert (restored.email, restored.password_hash, restored.api_token, restored.is_superuser) == ("gone@b.uz", None, None, True)
 
 
-async def test_a_required_sensitive_field_is_asked_for(make_kinds_logged_in, adapter):
+REQUIRED_UNSTORED = "Sensitive, so its value was not stored, and the field is required and has no default."
+
+
+async def test_a_required_sensitive_field_refuses_the_restore_and_no_value_is_taken(make_kinds_logged_in, adapter):
     client = make_kinds_logged_in(sensitive_patterns=("password", "hash", "token", "state", "note"))
     preset = await Preset.create(state="done", note="secret note")
     await _delete(client, "/dev-admin/m/kinds.Preset", preset.id)
@@ -512,28 +538,28 @@ async def test_a_required_sensitive_field_is_asked_for(make_kinds_logged_in, ada
     page = await client.get(path)
     text = _text(page)
     assert "State not stored Sensitive, so its value was not stored; it gets its default." in text
-    assert "Note not stored Sensitive, so its value was not stored; enter a value below." in text
-    assert 'name="note"' in page.text and "secret note" not in page.text and "done" not in text
+    assert f"Note: {REQUIRED_UNSTORED}" in text
+    assert 'name="note"' not in page.text and "secret note" not in page.text and "Yes, restore" not in page.text
     response = await post_form(client, path, {"note": "typed"})
-    assert response.status_code == 303, response.text
-    restored = await Preset.get(id=preset.id)
-    assert (restored.state, restored.note) == ("pending", "typed")
-    assert (await _latest(adapter)).changes[0].changes["note"] == {"changed": True}
+    assert response.status_code == 400 and f"Note: {REQUIRED_UNSTORED}" in _text(response)
+    assert not await Preset.filter(id=preset.id).exists()
 
 
-async def test_a_required_unstored_field_of_a_related_row_refuses_the_related_restore(make_kinds_logged_in, adapter):
-    client = make_kinds_logged_in(sensitive_patterns=("password", "hash", "token", "name"))
-    root = await Node.create(name="root")
-    child = await Node.create(name="child", parent=root)
-    await _delete(client, "/dev-admin/m/kinds.Node", root.id)
+async def test_a_required_unstored_field_of_a_related_row_refuses_the_related_restore(
+    make_logged_in, author_with_books_and_reviews, adapter
+):
+    client = make_logged_in(overrides={}, sensitive_patterns=("password", "hash", "token", "isbn"))
+    author = author_with_books_and_reviews
+    await _delete(client, AUTHOR, author.id)
     deleted = await _latest(adapter)
-    path = _undo("/dev-admin/m/kinds.Node", root.id, deleted.action_id, "restore")
+    path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
     page = await client.get(path)
-    assert "Name: Sensitive, so its value was not stored, and the field is required." in _text(page)
-    response = await post_form(client, path, {"name": "root again", "_related": "1"})
-    assert response.status_code == 400 and not await Node.filter(id=child.id).exists()
-    response = await post_form(client, path, {"name": "root again"})
-    assert response.status_code == 303 and (await Node.get(id=root.id)).name == "root again"
+    assert f"Isbn: {REQUIRED_UNSTORED}" in _text(page)
+    assert 'name="_related" value="1">' in page.text
+    response = await post_form(client, path, {"_related": "1", "isbn": "typed"})
+    assert response.status_code == 400 and not await Author.filter(id=author.id).exists()
+    assert (await post_form(client, path, {})).status_code == 303
+    assert await Author.filter(id=author.id).exists() and not await Book.filter(author_id=author.id).exists()
 
 
 class _NoAddBookAdmin(BookAdmin):
@@ -608,16 +634,38 @@ class _SavingAuthorAdmin(ModelAdmin):
         return await Author.create(**data)
 
 
-async def test_a_model_with_its_own_save_model_is_not_restored(make_logged_in, author, adapter):
+async def test_a_model_with_its_own_save_model_is_not_offered_for_restore(make_logged_in, author, adapter):
     await _delete(make_logged_in(), AUTHOR, author.id)
     deleted = await _latest(adapter)
     client = make_logged_in(overrides={"models.Author": _SavingAuthorAdmin})
     path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
-    page = await client.get(path)
-    assert "are saved by their own save_model, which cannot be given the key to restore." in _text(page)
-    assert "Yes, restore" not in page.text
-    assert (await post_form(client, path, {})).status_code == 400
+    assert (await client.get(path)).status_code == 404
+    assert (await post_form(client, path, {})).status_code == 404
+    assert "/restore" not in (await client.get(f"{AUTHOR}/{author.id}/history")).text
+    assert "/restore" not in (await client.get("/dev-admin/history")).text
     assert not await Author.filter(id=author.id).exists()
+
+
+class _SavingBooksAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        return await Book.create(**data)
+
+
+async def test_related_rows_saved_by_their_own_save_model_refuse_the_related_restore(
+    make_logged_in, author_with_books_and_reviews, adapter
+):
+    author = author_with_books_and_reviews
+    await _delete(make_logged_in(), AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    client = make_logged_in(overrides={"models.Book": _SavingBooksAdmin})
+    path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
+    page = await client.get(path)
+    assert "Books are saved by their own save_model, which cannot be given the key to restore." in _text(page)
+    assert 'name="_related" value="1">' in page.text
+    assert (await post_form(client, path, {"_related": "1"})).status_code == 400
+    assert not await Author.filter(id=author.id).exists()
+    assert (await post_form(client, path, {})).status_code == 303
+    assert await Author.filter(id=author.id).exists() and not await Book.filter(author_id=author.id).exists()
 
 
 async def test_a_restored_row_can_be_deleted_and_restored_again(logged_in, book, adapter):
@@ -706,19 +754,19 @@ async def test_a_value_stored_before_the_field_became_sensitive_is_never_shown_o
     assert "leak" not in str((await _latest(adapter)).changes[0].snapshot)
 
 
-async def test_a_required_field_missing_from_the_stored_row_is_asked_for(make_kinds_logged_in, adapter):
+async def test_a_required_field_missing_from_the_stored_row_refuses_the_restore(make_kinds_logged_in, adapter):
     client = make_kinds_logged_in()
     action_id = await _insert(adapter, [ChangeRecord(
         model_key="kinds.Preset", object_pk="12", object_repr="Preset #12", op="delete", changes={},
         snapshot={"id": 12, "state": "done"}, field_labels={},
     )], kind="delete")
     path = _undo("/dev-admin/m/kinds.Preset", 12, action_id, "restore")
-    text = _text(await client.get(path))
-    assert "Note Not in the stored row; enter a value below." in text
-    assert "Serial Not in the stored row; it gets its default." in text
-    assert (await post_form(client, path, {"note": "given"})).status_code == 303
-    restored = await Preset.get(id=12)
-    assert (restored.state, restored.note, restored.serial) == ("done", "given", 0)
+    page = await client.get(path)
+    text = _text(page)
+    assert "Note: Not in the stored row, and the field is required and has no default." in text
+    assert "Serial Not in the stored row; it gets its default." in text and 'name="note"' not in page.text
+    assert (await post_form(client, path, {"note": "given"})).status_code == 400
+    assert not await Preset.filter(id=12).exists()
 
 
 class _NoAddBooksAdmin(BookAdmin):
@@ -733,7 +781,7 @@ async def test_related_rows_of_a_model_the_user_may_not_add_to_are_refused(make_
     client = make_logged_in(overrides={"models.Book": _NoAddBooksAdmin})
     path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
     text = _text(await client.get(path))
-    assert "The related rows cannot be restored; uncheck the box to restore only this row:" in text
+    assert "Restoring it with the rows removed with it is not possible:" in text
     assert "You are not allowed to add books." in text
     response = await post_form(client, path, {"_related": "1"})
     assert response.status_code == 400 and not await Author.filter(id=author.id).exists()
@@ -752,7 +800,7 @@ async def test_a_reference_set_again_since_is_skipped(logged_in, author_with_boo
     page = await logged_in.get(path)
     text = _text(page)
     assert "Skipped: it has been set again since." in text and "Will be put back." in text
-    assert "put back the reference that was cleared" in text
+    assert "put back the reference to them that was cleared" in text
     assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 303
     assert (await Review.get(id=reviews[0].id)).book_id == other.id
     assert (await Review.get(id=reviews[1].id)).book_id == reviews[1].book_id
@@ -867,3 +915,332 @@ async def test_a_reference_the_user_may_not_change_refuses_the_related_restore(
     assert "Book: You are not allowed to change it." in text
     assert (await post_form(client, path, {"_related": "1"})).status_code == 400
     assert not await Author.filter(id=author.id).exists()
+
+
+# Fix round 1
+
+
+class _GuardedAccountAdmin(ModelAdmin):
+    readonly_fields = ["is_superuser"]
+
+
+class _HiddenFlagAccountAdmin(ModelAdmin):
+    exclude = ["is_superuser"]
+
+
+async def test_a_deleted_superuser_comes_back_with_access_only_if_the_add_form_may_grant_it(make_logged_in, adapter):
+    client = make_logged_in()
+    account = await Account.create(email="boss@b.uz", password_hash="hash:x", is_superuser=True)
+    await _delete(client, "/dev-admin/m/models.Account", account.id)
+    deleted = await _latest(adapter)
+    path = _undo("/dev-admin/m/models.Account", account.id, deleted.action_id, "restore")
+    for admin_class in (_GuardedAccountAdmin, _HiddenFlagAccountAdmin):
+        guarded = make_logged_in(overrides={"models.Account": admin_class})
+        page = await guarded.get(path)
+        assert "Stored as yes, restored as no: the add form does not let you grant access." in _text(page)
+    response = await post_form(guarded, path, {"password_hash": "hash:chosen", "is_superuser": "on"})
+    assert response.status_code == 303
+    restored = await Account.get(id=account.id)
+    assert (restored.is_superuser, restored.password_hash) == (False, None)
+
+
+async def test_a_posted_value_for_a_sensitive_field_is_ignored(logged_in, adapter):
+    account = await Account.create(email="gone@b.uz", password_hash="hash:x", api_token="t")
+    await _delete(logged_in, "/dev-admin/m/models.Account", account.id)
+    deleted = await _latest(adapter)
+    path = _undo("/dev-admin/m/models.Account", account.id, deleted.action_id, "restore")
+    page = await logged_in.get(path)
+    assert 'name="password_hash"' not in page.text and 'name="api_token"' not in page.text
+    response = await post_form(logged_in, path, {"password_hash": "hash:chosen", "api_token": "chosen"})
+    assert response.status_code == 303
+    restored = await Account.get(id=account.id)
+    assert (restored.password_hash, restored.api_token) == (None, None)
+
+
+async def test_values_the_add_form_does_not_set_are_restored_as_stored(make_logged_in, book, adapter):
+    await _delete(make_logged_in(), BOOK, book.id)
+    deleted = await _latest(adapter)
+    client = make_logged_in(overrides={"models.Book": _ReadOnlyIsbnAdmin})
+    path = _undo(BOOK, book.id, deleted.action_id, "restore")
+    text = _text(await client.get(path))
+    assert "Isbn 1 The add form does not let you set this; it is restored as stored." in text
+    assert "Title Old The add form" not in text
+    assert (await post_form(client, path, {})).status_code == 303
+    assert (await Book.get(id=book.id)).isbn == "1"
+
+
+async def _two_authors_deleted_together(client, adapter):
+    authors = [await Author.create(name=name) for name in ("First", "Second")]
+    books = {}
+    for author in authors:
+        books[author.id] = [
+            (await Book.create(title=f"{author.name} {number}", isbn=f"{author.name}-{number}", price=1, status="draft", author=author)).id
+            for number in range(2)
+        ]
+    data = {"action": "delete_selected", "selected": [str(author.id) for author in authors], "confirmed": "1"}
+    assert (await post_form(client, "/dev-admin/m/models.Author/action", data)).status_code == 303
+    return authors, books, await _latest(adapter)
+
+
+async def test_a_bulk_delete_offers_this_objects_rows_and_the_other_objects_separately(logged_in, adapter):
+    authors, books, deleted = await _two_authors_deleted_together(logged_in, adapter)
+    first, second = authors
+    path = _undo(AUTHOR, first.id, deleted.action_id, "restore")
+    page = await logged_in.get(path)
+    text = _text(page)
+    assert "Also restore the 2 rows removed with it" in text and 'name="_related" value="1" checked' in page.text
+    assert "Also restore the 3 other rows that action deleted independently of this one" in text
+    assert 'name="_others" value="1">' in page.text
+    assert "Removed with it Books (2) First 0 First 1" in text
+    assert "Deleted by the same action, independently of it Authors (1) Second Books (2) Second 0 Second 1" in text
+    assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 303
+    assert sorted(await Book.filter(author_id=first.id).values_list("id", flat=True)) == books[first.id]
+    assert not await Author.filter(id=second.id).exists() and not await Book.filter(author_id=second.id).exists()
+    second_path = _undo(AUTHOR, second.id, deleted.action_id, "restore")
+    assert (await post_form(logged_in, second_path, {"_related": "1"})).status_code == 303
+    assert sorted(await Book.filter(author_id=second.id).values_list("id", flat=True)) == books[second.id]
+
+
+async def test_the_other_objects_of_a_bulk_delete_can_be_restored_too(logged_in, adapter):
+    authors, books, deleted = await _two_authors_deleted_together(logged_in, adapter)
+    path = _undo(AUTHOR, authors[0].id, deleted.action_id, "restore")
+    assert (await post_form(logged_in, path, {"_related": "1", "_others": "1"})).status_code == 303
+    assert await Author.filter(id__in=[author.id for author in authors]).count() == 2
+    assert await Book.all().count() == 4
+
+
+class _HiddenBookAdmin(BookAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+@pytest.mark.parametrize("settings", [
+    {"overrides": {"models.Book": _HiddenBookAdmin}},
+    {"overrides": {}, "exclude_models": ["models.Book"]},
+])
+async def test_rows_of_models_the_viewer_cannot_see_are_redacted(make_logged_in, author_with_books_and_reviews, adapter, settings):
+    author = author_with_books_and_reviews
+    ids = sorted(await Book.filter(author_id=author.id).values_list("id", flat=True))
+    await _delete(make_logged_in(), AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    client = make_logged_in(**settings)
+    page = await client.get(_undo(AUTHOR, author.id, deleted.action_id, "restore"))
+    text = _text(page)
+    assert "Book 01" not in page.text and "Book 02" not in page.text
+    assert f"models.Book (3) #{ids[0]} #{ids[1]} #{ids[2]}" in text
+    assert ("You are not allowed to add models.Book." in text) or ("models.Book is not in the panel" in text)
+
+
+@pytest.mark.parametrize("current, old", [
+    (datetime(2026, 11, 1, 6, 30, tzinfo=UTC), datetime(2026, 11, 1, 5, 30, tzinfo=UTC)),
+    (datetime(2026, 11, 1, 5, 30, tzinfo=UTC), datetime(2026, 11, 1, 6, 30, tzinfo=UTC)),
+])
+async def test_a_revert_in_the_repeated_hour_writes_the_stored_instant(make_kinds_logged_in, adapter, current, old):
+    client = make_kinds_logged_in(timezone="America/New_York")
+    gadget = await Gadget.create(code="g", happened_at=old)
+    history = client.devadmin.history
+    async with history.action(actor=None, summary="", kind="update", source="code") as act:
+        before = history.snapshot(gadget)
+        gadget.happened_at = current
+        await gadget.save()
+        await act.record_update(gadget, before=before)
+    changed = await _latest(adapter)
+    path = _undo("/dev-admin/m/kinds.Gadget", gadget.id, changed.action_id, "revert")
+    text = _text(await client.get(path))
+    assert "Will be written." in text and "It already has this value." not in text
+    assert (await post_form(client, path, {})).status_code == 303
+    assert (await Gadget.get(id=gadget.id)).happened_at == old
+
+
+async def _code_update(client, obj, **values):
+    history = client.devadmin.history
+    async with history.action(actor=None, summary="", kind="update", source="code") as act:
+        before = history.snapshot(obj)
+        for name, value in values.items():
+            setattr(obj, name, value)
+        await obj.save()
+        await act.record_update(obj, before=before)
+
+
+async def test_a_revert_writes_stored_text_exactly(logged_in, author, adapter):
+    book = await Book.create(title="Spaced ", isbn="s", price=1, status="draft", author=author)
+    await _code_update(logged_in, book, title="Plain")
+    changed = await _latest(adapter)
+    assert (await post_form(logged_in, _undo(BOOK, book.id, changed.action_id, "revert"), {})).status_code == 303
+    assert (await Book.get(id=book.id)).title == "Spaced "
+    await Author.filter(id=author.id).update(bio="")
+    writer = await Author.get(id=author.id)
+    await _code_update(logged_in, writer, bio="line\r\nbreak")
+    changed = await _latest(adapter)
+    assert (await post_form(logged_in, _undo(AUTHOR, author.id, changed.action_id, "revert"), {})).status_code == 303
+    assert (await Author.get(id=author.id)).bio == ""
+    await Author.filter(id=author.id).update(bio=" leading")
+    await _code_update(logged_in, await Author.get(id=author.id), bio="other")
+    changed = await _latest(adapter)
+    await Author.filter(id=author.id).update(bio="leading")
+    text = _text(await logged_in.get(_undo(AUTHOR, author.id, changed.action_id, "revert")))
+    assert "It already has this value." not in text and "Will be written." in text
+
+
+async def test_a_restore_writes_stored_text_exactly(logged_in, author, adapter):
+    book = await Book.create(title=" Spaced\r\n", isbn="s ", price=1, status="draft", author=author)
+    await _delete(logged_in, BOOK, book.id)
+    deleted = await _latest(adapter)
+    assert (await post_form(logged_in, _undo(BOOK, book.id, deleted.action_id, "restore"), {})).status_code == 303
+    restored = await Book.get(id=book.id)
+    assert (restored.title, restored.isbn) == (" Spaced\r\n", "s ")
+
+
+async def test_a_cleared_reference_that_was_not_stored_is_listed(make_logged_in, author_with_books_and_reviews, adapter):
+    client = make_logged_in(sensitive_patterns=("password", "hash", "token", "book"), overrides={})
+    author = author_with_books_and_reviews
+    await _delete(client, AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    text = _text(await client.get(_undo(AUTHOR, author.id, deleted.action_id, "restore")))
+    assert "Cleared references that cannot be put back" in text
+    assert text.count("Not stored, so it cannot be put back.") == 2
+
+
+class _ReadOnlyBookReviewAdmin(ModelAdmin):
+    readonly_fields = ["book"]
+
+
+async def test_a_reference_put_back_on_a_read_only_field_says_so(make_logged_in, author_with_books_and_reviews, adapter):
+    author = author_with_books_and_reviews
+    await _delete(make_logged_in(), AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Review": _ReadOnlyBookReviewAdmin})
+    path = _undo(AUTHOR, author.id, deleted.action_id, "restore")
+    text = _text(await client.get(path))
+    assert text.count("Will be put back, although the form of that model does not let you edit this field.") == 2
+    assert (await post_form(client, path, {"_related": "1"})).status_code == 303
+    assert await Review.filter(book_id__isnull=False).count() == 2
+
+
+async def test_a_reference_set_by_someone_else_during_the_restore_is_left_alone(
+    logged_in, author_with_books_and_reviews, author, adapter, monkeypatch
+):
+    writer = author_with_books_and_reviews
+    review = await Review.all().order_by("id").first()
+    await _delete(logged_in, AUTHOR, writer.id)
+    deleted = await _latest(adapter)
+    elsewhere = await Book.create(title="Elsewhere", isbn="else", price=1, status="draft", author=author)
+    original = type(adapter).set_if
+
+    async def racing(self, model, pk, field, expected, value):
+        if pk == review.id:
+            await Review.filter(id=review.id).update(book_id=elsewhere.id)
+        return await original(self, model, pk, field, expected, value)
+
+    monkeypatch.setattr(type(adapter), "set_if", racing)
+    response = await post_form(logged_in, _undo(AUTHOR, writer.id, deleted.action_id, "restore"), {"_related": "1"})
+    assert response.status_code == 303
+    flash = await logged_in.get(response.headers["location"])
+    assert "1 reference had been set again or removed meanwhile and was left as it is." in unescape(flash.text)
+    assert (await Review.get(id=review.id)).book_id == elsewhere.id
+    created = await _latest(adapter)
+    assert str(review.id) not in [change.object_pk for change in created.changes if change.model_key == "models.Review"]
+
+
+async def test_an_entry_without_a_link_answers_404(logged_in, book, adapter):
+    record = ChangeRecord(
+        model_key="models.Book", object_pk=str(book.id), object_repr="Old", op="update",
+        changes={"title": {"old": "Older", "new": "Old"}}, snapshot={}, field_labels={},
+    )
+    action_id = await _insert(adapter, [record, record])
+    history = await logged_in.get(f"{BOOK}/{book.id}/history")
+    assert f"/{action_id}/revert" not in history.text
+    assert (await logged_in.get(_undo(BOOK, book.id, action_id, "revert"))).status_code == 404
+
+
+async def test_the_reference_put_back_by_a_restore_can_be_reverted(logged_in, author_with_books_and_reviews, adapter):
+    author = author_with_books_and_reviews
+    await _delete(logged_in, AUTHOR, author.id)
+    deleted = await _latest(adapter)
+    await post_form(logged_in, _undo(AUTHOR, author.id, deleted.action_id, "restore"), {"_related": "1"})
+    restored = await _latest(adapter)
+    review = await Review.filter(book_id__isnull=False).order_by("id").first()
+    history = await logged_in.get(f"/dev-admin/m/models.Review/{review.id}/history")
+    path = _undo("/dev-admin/m/models.Review", review.id, restored.action_id, "revert")
+    assert f'href="{path}"' in history.text
+    assert (await post_form(logged_in, path, {})).status_code == 303
+    assert (await Review.get(id=review.id)).book_id is None
+
+
+async def test_checking_a_large_cascade_runs_a_bounded_number_of_queries(logged_in, author_with_30_books, adapter, count_queries):
+    await _delete(logged_in, AUTHOR, author_with_30_books.id)
+    deleted = await _latest(adapter)
+    with count_queries() as counter:
+        page = await logged_in.get(_undo(AUTHOR, author_with_30_books.id, deleted.action_id, "restore"))
+    assert page.status_code == 200 and "Also restore the 30 rows removed with it" in _text(page)
+    assert counter.count < 40
+
+
+LIMITED_ROLE = "devadmin_test_limited"
+
+
+@asynccontextmanager
+async def _limited_role(adapter, monkeypatch):
+    connection = connections.get("default")
+    await connection.execute_script(
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{LIMITED_ROLE}')"
+        f" THEN CREATE ROLE {LIMITED_ROLE}; END IF; END $$;"
+        f" GRANT USAGE ON SCHEMA public TO {LIMITED_ROLE};"
+        f" GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {LIMITED_ROLE};"
+        f" GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {LIMITED_ROLE};"
+    )
+
+    @asynccontextmanager
+    async def limited(self):
+        async with in_transaction() as transaction:
+            await transaction.execute_script(f"SET LOCAL ROLE {LIMITED_ROLE}")
+            yield transaction
+
+    monkeypatch.setattr(type(adapter), "atomic", limited)
+    try:
+        yield
+    finally:
+        monkeypatch.undo()
+        await connection.execute_script(f"DROP OWNED BY {LIMITED_ROLE}; DROP ROLE {LIMITED_ROLE};")
+
+
+@pytest.mark.postgres
+async def test_postgres_a_role_without_sequence_rights_gets_a_clean_refusal(logged_in, author, adapter, monkeypatch):
+    book = await Book.create(title="Ahead", isbn="pg-ahead", price=1, status="draft", author=author)
+    await _delete(logged_in, BOOK, book.id)
+    deleted = await _latest(adapter)
+    connection = connections.get("default")
+    await connection.execute_script("SELECT setval(pg_get_serial_sequence('\"book\"', 'id'), 1, false)")
+    async with _limited_role(adapter, monkeypatch):
+        response = await post_form(logged_in, _undo(BOOK, book.id, deleted.action_id, "restore"), {})
+    assert response.status_code == 400
+    text = _text(response)
+    assert "Nothing was restored:" in text and "needs the SELECT and UPDATE privileges on that sequence" in text
+    assert not await Book.filter(id=book.id).exists()
+    assert (await _latest(adapter)).action_id == deleted.action_id
+
+
+@pytest.mark.postgres
+async def test_postgres_a_role_with_only_sequence_usage_restores_a_key_below_the_sequence(
+    logged_in, author, adapter, monkeypatch
+):
+    books = [await Book.create(title=f"B{n}", isbn=f"pg{n}", price=1, status="draft", author=author) for n in range(2)]
+    await _delete(logged_in, BOOK, books[0].id)
+    deleted = await _latest(adapter)
+    async with _limited_role(adapter, monkeypatch):
+        response = await post_form(logged_in, _undo(BOOK, books[0].id, deleted.action_id, "restore"), {})
+    assert response.status_code == 303, response.text
+    assert await Book.filter(id=books[0].id).exists()
+
+
+async def test_a_cascaded_leaf_offers_its_parents_checked_when_nothing_else_works(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in()
+    root = await Node.create(name="root")
+    leaf = await Node.create(name="leaf", parent=root)
+    await _delete(client, "/dev-admin/m/kinds.Node", root.id)
+    deleted = await _latest(adapter)
+    path = _undo("/dev-admin/m/kinds.Node", leaf.id, deleted.action_id, "restore")
+    page = await client.get(path)
+    assert "_related" not in page.text and 'name="_others" value="1" checked' in page.text
+    assert (await post_form(client, path, {"_others": "1"})).status_code == 303
+    assert {node.id: node.parent_id for node in await Node.all()} == {root.id: None, leaf.id: root.id}

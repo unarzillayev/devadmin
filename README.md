@@ -569,9 +569,9 @@ removes from the form still appear in history. Use `sensitive_patterns` to hide 
 An update entry on an object's history page has a "Revert" link while the object exists and the user
 may change it, by the same rule as the change form: `has_change_permission` for the object, a model
 that is not read-only, and a row inside `get_queryset_filters`. The address is
-`<mount>/m/<model key>/<primary key>/history/<action id>/revert`. An action that has no update of that
-object, or another object's action, answers 404, and so does the address for a user without that
-permission (403 on POST).
+`<mount>/m/<model key>/<primary key>/history/<action id>/revert`. It answers 404 whenever the history
+page shows no link: for an action with no update of that object, or with more than one change of it,
+for another object's action, and for a user without that permission (403 on POST).
 
 - The confirmation page lists the fields the entry changed, each with its current value and the value
   the revert would write, the old value stored in the entry. A field is left out, with the reason on
@@ -580,10 +580,14 @@ permission (403 on POST).
   of the form by `fields`, `fieldsets` or `exclude`, the primary key, automatic timestamps, generated
   values, unsupported types); and when the model no longer has it. If no field is left, the page says
   so and has no button.
-- The stored values are untrusted text and go through the form like typed values: each is turned into
-  the text a user would type, then parsed and checked by the form. Date-times are passed with their
-  UTC offset, so the revert writes the instant that was stored whatever `timezone` is, including in
-  the hour that occurs twice when the clocks go back.
+- The stored values are untrusted, so each one passes the form's checks for its field (type, length,
+  choices, valid text, decimal places and range). They are not typed input, though: they are written
+  exactly as stored, without the form's conveniences. Spaces are not trimmed, an empty string stays
+  an empty string, and line endings are kept.
+- A date-time is written as the instant that was stored, in UTC, whatever `timezone` is. Whether a
+  field already has its old value is decided by comparing values, for date-times by comparing
+  instants, never by local clock text, so the hour that occurs twice when the clocks go back makes
+  no difference.
 - The page also checks that the old target of each foreign key still exists and that no other row
   holds an old unique value. If any field fails, nothing is written and the page shows the error on
   that field.
@@ -597,52 +601,81 @@ permission (403 on POST).
 - An object changed again after the entry can still be reverted for the entry's fields. Only those
   fields are written, and the page shows their current values next to the values to write, so you
   see what would be overwritten.
+- Any update entry can be reverted this way, including one recorded by an action, by a delete routine,
+  or by a restore that put a reference back.
 
 ### Restoring a deleted object
 
-A delete entry has a "Restore" link on the deleted object's history page, and under the entry on
-Recent actions, while no row with that key exists and the user has add permission on a model that is
-not read-only. The address is `<mount>/m/<model key>/<primary key>/history/<action id>/restore`. The
-history of a deleted row answers 404 for an admin class that overrides `has_view_permission` or
-`get_queryset_filters` (see [History pages](#history-pages)), and so does this address: such objects
-cannot be restored from the panel.
+A delete entry has a "Restore" link on the deleted object's history page, and in a "Restore:" line
+under the entry on Recent actions. The link is shown only while no row with that key exists, for a
+user with view and add permission on a model that is not read-only and whose admin class does not
+override `save_model` (see below). The address is
+`<mount>/m/<model key>/<primary key>/history/<action id>/restore`, and it answers 404 whenever no
+link is shown (403 on POST for a user without add permission). The history of a deleted row answers
+404 for an admin class that overrides `has_view_permission` or `get_queryset_filters` (see
+[History pages](#history-pages)), so such objects cannot be restored from the panel.
 
 - The confirmation page shows the values the restore will write, from the snapshot the delete stored,
-  with the original primary key.
-- The same action usually deleted other rows by cascade and set references to them to empty. The page
-  lists them and offers, checked by default, "Also restore the N rows removed with it and put back the
-  M references that were cleared". Checked, every row that action deleted is created again and every
-  reference it cleared is set back, in one transaction. A reference is set back only when its row
-  still exists and the field still holds what the delete left there (normally nothing); otherwise the
-  page lists it as skipped. Unchecked, only this object is created. For "Delete selected", the other
-  selected objects count among the rows removed with it.
+  with the original primary key. Values are restored as they were stored, under the same checks and
+  the same exactness as a revert. This includes the values of fields the add form does not let you
+  set (`readonly_fields`, fields left out of the form, creation timestamps), because a restore
+  recreates the row as it was. The page marks those fields.
+- A restore never takes a value from the request. Values that were never stored do not come back: a
+  sensitive field, a field the stored row does not have (added since the delete) and a field of an
+  unsupported type get their default, or stay empty when nullable, and the page says which. If such a
+  field is required and has no default, the restore of that row is refused, naming the field.
+- A row of the user model (`user_model`) whose stored access flag (`access_flag`) is true gets that
+  flag back only when the flag is a field the add form of that model lets the user set. Otherwise
+  the row is restored with the flag false, and the page says so. A restore can therefore never grant
+  panel access that the add form could not.
+- A field that updates itself on every save (`auto_now`) gets the time of the restore.
+- The same action usually deleted other rows and cleared references to them. The page shows them in
+  two groups, each with its own checkbox:
+  - "Removed with it" covers the rows whose deletion followed from this object's: rows whose stored
+    foreign key points at it, and rows pointing at those, and so on. It also covers the references
+    to any of them that the delete cleared. Its box, "Also restore the N rows removed with it and put
+    back the M references to them that were cleared", is checked by default, unless restoring them
+    is refused while restoring this object alone would work.
+  - "Deleted by the same action, independently of it" covers the other rows of that action. These
+    are the other objects of a "Delete selected", the rows removed with them, and, when this object
+    was itself removed by cascade, the parent whose delete removed it. It also covers the references
+    to them that were cleared. Its box is unchecked by default. It is checked by default only when
+    nothing else can work, such as a cascaded child whose parent was deleted by the same action.
+  - Unchecked boxes leave those rows and references alone. Everything chosen is restored in one
+    transaction.
+- A cleared reference is set back only when its row still exists and the field still holds what the
+  delete left there (normally nothing); otherwise the page lists it as skipped. The write is
+  conditional inside the transaction, so a reference that someone sets between the page and the
+  write is left as it is, and the message after the restore counts it. A reference on a sensitive
+  foreign key had no stored value; the page lists it under "Cleared references that cannot be put
+  back". A reference is set back even when that model's form does not let the user edit the field
+  (`readonly_fields`, `exclude`), as the delete cleared it without the form; the page says so on that
+  line. The user still needs view and change permission on that row, and the row must be inside
+  `get_queryset_filters`.
 - Rows are inserted parents first. A row that refers to itself is inserted as it was. Rows that refer
   to each other in a circle are inserted with one of those references empty, and the reference is set
   right after, in the same transaction; that reference must be nullable, otherwise the restore is
   refused. The order follows the stored action, so it is the same every time.
-- Values that were never stored cannot come back. A sensitive field, a field the stored row does not
-  have (added since the delete) and a field of an unsupported type get their default, or stay empty
-  when nullable, and the page says which. If a sensitive or missing field of the object itself is
-  required and has no default, the page asks for its value with the form's own field. A required field
-  of an unsupported type, and such a field of the other rows of the action, cannot be asked for:
-  restoring them is refused, naming the field.
-- A date-time that updates itself on every save (`auto_now`) gets the time of the restore; one set on
-  creation keeps its stored value.
-- The restore is refused, and nothing is written, when a row with that key exists again; another row
+- The restore is refused, and nothing is written, when a related row's key exists again; another row
   holds a unique value; a foreign key's target does not exist and is not restored in the same
   operation; a field of the stored row no longer exists on the model; a stored value no longer passes
-  the form's checks; the model of a related row is not in the panel, may not be added to by this
-  user, or scopes its rows per user; a reference to put back is on a row outside the user's
-  `get_queryset_filters` or that the user may not change; or a model's class overrides `save_model`.
-  The page lists every reason. A database error during the writes rolls everything back.
+  the form's checks; a required value was never stored; the model of a related row is not in the
+  panel, may not be added to by this user, scopes its rows per user, or overrides `save_model`; or a
+  reference to put back is on a row the user may not change or cannot reach. The page lists every
+  reason, for each of the two groups. A database error during the writes rolls everything back.
+- Rows of models the user may not view, or that are not in the panel, are listed by model key and
+  primary key only, as on Recent actions.
 - The panel writes the rows itself, through the adapter, with their primary key and the values the
-  form never writes (generated keys, creation timestamps). It does not call an overridden
-  `save_model`: the hook's contract gives it the submitted fields of a new row, not a key it must keep,
-  and a hook that ignored the key would create a different row and break every reference to the old
-  one. A model whose class overrides `save_model` is therefore not restored from the panel.
+  form never writes. It does not call an overridden `save_model`: the hook's contract gives it the
+  submitted fields of a new row, not a key it must keep, and a hook that ignored the key would create
+  a different row and break every reference to the old one. A model whose class overrides
+  `save_model` is therefore not restored from the panel.
 - On PostgreSQL, when a restored key is at or beyond the next value of the key's sequence (a serial or
-  identity column), the sequence is moved past it so that the next insert does not collide. A key
-  below the sequence, the normal case, leaves it as it is.
+  identity column), the sequence is moved past it in a single `setval` statement that never moves it
+  backwards, so that the next insert does not collide. The check needs `USAGE` on the sequence, which
+  an application role normally has. Moving the sequence needs `SELECT` and `UPDATE` on it; without
+  them the restore is refused with a message that says so, and nothing is written. A key below the
+  sequence, the normal case, leaves it as it is.
 - Each restored row is recorded as a create and each reference put back as an update, under one action
   of kind `create` whose `meta` holds `"restore"` with the same fields as a revert, naming the delete
   action. History pages show its kind as `restore`. The object's history then shows its whole life:
@@ -745,7 +778,7 @@ object).
 - A field whose name contains one of `sensitive_patterns` (`password`, `secret`, `token`, `hash` by
   default) is hidden from lists and forms and masked in history. It cannot be named in `list_display`,
   `search_fields`, `list_filter`, `fields`, `fieldsets` or `readonly_fields`. Passwords therefore cannot
-  be set from the panel. A model's own primary key is still shown and searchable when its name matches.
+  be set from the panel, not even by a restore, which leaves them empty or at their default. A model's own primary key is still shown and searchable when its name matches.
 - A user who passes login can do everything by default. `read_only_models`, `exclude_models` and the
   `has_*_permission` methods narrow that.
 - `get_queryset_filters` scopes the rows the panel reaches: the list page and its CSV export,

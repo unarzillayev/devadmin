@@ -186,10 +186,29 @@ def _change_view(
     return ChangeView(op, note, rows, undo[0], undo[1])
 
 
+def single_change(entry: HistoryEntry, key: str, object_pk: str, op: str) -> ChangeRecord | None:
+    found = [
+        change
+        for change in entry.changes
+        if change.model_key == key and change.object_pk == object_pk and change.op == op
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def own_save(admin: BoundAdmin) -> bool:
+    return type(admin.options).save_model is not ModelAdmin.save_model
+
+
+def may_restore(request: Request, admin: BoundAdmin | None) -> bool:
+    if admin is None or _object_dependent_view(admin) or own_save(admin):
+        return False
+    return admin.options.has_view_permission(request) and admin.options.has_add_permission(request)
+
+
 def _undo_link(
     request: Request, entry: HistoryEntry, change: ChangeRecord, key: str, pk: Any, revert: bool, restore: bool
 ) -> tuple[str, str | None]:
-    if len(entry.changes) != 1:
+    if single_change(entry, change.model_key, change.object_pk, change.op) is not change:
         return "", None
     if change.op == "update" and revert:
         return "Revert", url(request, "m", key, pk, "history", entry.action_id, "revert")
@@ -258,7 +277,7 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     entries = found[:PER_PAGE]
     zone = ctx.site.zone
     revert = state == LOADED and admin.options.has_change_permission(request, obj)
-    restore = state == GONE and admin.options.has_add_permission(request)
+    restore = state == GONE and may_restore(request, admin)
     shown = {entry.action_id for entry in entries}
     views = []
     for entry in entries:
@@ -316,14 +335,11 @@ def _line(
         return ChangeLine(op, printable_line(change.model_key), f"#{object_pk}", None)
     text = printable_line(change.object_repr) if change.object_repr else f"#{object_pk}"
     restore_link = None
-    if change.op == "delete" and (change.model_key, change.object_pk) in gone:
+    unique = single_change(entry, change.model_key, change.object_pk, "delete") is change
+    if change.op == "delete" and unique and (change.model_key, change.object_pk) in gone:
         restore_link = url(request, "m", change.model_key, change.object_pk, "history", entry.action_id, "restore")
     link = url(request, "m", change.model_key, change.object_pk, "history")
     return ChangeLine(op, admin.label, text, link, restore_link)
-
-
-def _restorable(request: Request, admin: BoundAdmin | None) -> bool:
-    return admin is not None and admin.options.has_add_permission(request) and not _object_dependent_view(admin)
 
 
 async def _gone(
@@ -334,7 +350,7 @@ async def _gone(
         for change in entry.changes[:line_limit]:
             if change.op != "delete" or not isinstance(change.model_key, str) or not isinstance(change.object_pk, str):
                 continue
-            if _restorable(request, visible(change.model_key)):
+            if may_restore(request, visible(change.model_key)):
                 wanted.setdefault(change.model_key, []).append(change.object_pk)
     adapter = ctx_of(request).adapter
     gone = set()

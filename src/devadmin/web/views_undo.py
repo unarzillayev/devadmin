@@ -1,7 +1,8 @@
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Any
 
 from starlette.exceptions import HTTPException
@@ -10,17 +11,7 @@ from starlette.responses import RedirectResponse, Response
 
 from devadmin.adapters.base import FieldInfo, FieldType, Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
-from devadmin.core.forms import (
-    UNREADABLE,
-    FormField,
-    field_zones,
-    form_fields,
-    initial_values,
-    parse_form,
-    resolve_fk_values,
-    stored_text,
-    writable_field,
-)
+from devadmin.core.forms import UNREADABLE, form_fields, same_value, stored_value
 from devadmin.core.listing import scoped_rows
 from devadmin.core.undo import InsertPlan, Pending, insert_order
 from devadmin.history.diff import CHANGED
@@ -41,7 +32,7 @@ from devadmin.web.deps import (
     url,
 )
 from devadmin.web.views_delete import _Models
-from devadmin.web.views_history import _object_dependent_view, _when
+from devadmin.web.views_history import _object_dependent_view, _when, may_restore, own_save, single_change
 
 logger = logging.getLogger("devadmin")
 
@@ -53,8 +44,15 @@ UNCHANGED_REASON = "It already has this value."
 WRITES = "Will be written."
 MISSING_TARGET = "The row it refers to (#{key}) does not exist."
 TAKEN = "Another row already has this value."
+SAME_ACTION = " It was deleted by the same action: restore it together with this row."
 OWN_SAVE = "{plural} are saved by their own save_model, which cannot be given the key to restore."
+NOT_IN_FORM = "The add form does not let you set this; it is restored as stored."
+FLAG_KEPT_OFF = "Stored as yes, restored as no: the add form does not let you grant access."
 NOTHING_TO_REVERT = "Nothing was reverted: no field of that change can be written back."
+PUT_BACK = "Will be put back."
+PUT_BACK_DIRECTLY = "Will be put back, although the form of that model does not let you edit this field."
+GONE_SINCE = "Skipped: that row no longer exists."
+SET_SINCE = "Skipped: it has been set again since."
 _SKIPPED_KINDS = frozenset({FieldType.M2M})
 _UNCHECKED_UNIQUE = frozenset({FieldType.JSON, FieldType.M2M, FieldType.UNSUPPORTED})
 
@@ -75,16 +73,10 @@ async def _entry_change(
     ctx: Ctx, key: str, object_pk: str, raw_action: str, op: str
 ) -> tuple[HistoryEntry, ChangeRecord]:
     entry = await ctx.adapter.history.action(_action_id(raw_action))
-    if entry is None:
+    change = single_change(entry, key, object_pk, op) if entry is not None else None
+    if change is None:
         raise HTTPException(404)
-    found = [
-        change
-        for change in entry.changes
-        if change.model_key == key and change.object_pk == object_pk and change.op == op
-    ]
-    if len(found) != 1:
-        raise HTTPException(404)
-    return entry, found[0]
+    return entry, change
 
 
 def _label_entry(change: ChangeRecord, name: str) -> dict:
@@ -123,66 +115,78 @@ def _entry_when(request: Request, entry: HistoryEntry) -> str:
     return _when(entry.created_at, ctx_of(request).site.zone)[0]
 
 
-async def _existing(ctx: Ctx, models: _Models, key: str, name: str, values: list[Any]) -> set[Any] | None:
+def _plain(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else value
+
+
+def _converter(ctx: Ctx) -> Callable[[FieldInfo, str], Any]:
+    return views_form._key_converter(ctx)
+
+
+@dataclass
+class _Row:
+    change: ChangeRecord | None
+    key: str
+    pk: Any
+    fields: list[FieldInfo]
+    labels: dict[str, str] = field(default_factory=dict)
+    data: dict[str, Any] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
+    values: list["ValueRow"] = field(default_factory=list)
+
+
+async def _found(ctx: Ctx, models: _Models, key: str, name: str, values: list[Any]) -> list[tuple[Any, Any]] | None:
     if not values:
-        return set()
+        return []
     try:
         model = models.info(key).model
     except KeyError:
-        return set()
+        return []
     column = next((info.column for info in models.fields(key) if info.name == name), None)
     if column is None:
-        return set()
+        return []
     query = Query(filters=[Filter(name, "in", list(values))], search=[], ordering=[], joins=[])
     try:
-        rows = await ctx.adapter.query(model, query, 0, len(values))
+        rows = await ctx.adapter.query(model, query, 0, 2 * len(values))
     except RejectedValue:
         return None
-    return {ctx.adapter.to_dict(row).get(column) for row in rows}
+    return [(_plain(ctx.adapter.to_dict(row).get(column)), ctx.adapter.pk_of(row)) for row in rows]
 
 
-async def _missing_targets(
-    ctx: Ctx,
-    models: _Models,
-    fields: list[FieldInfo],
-    data: dict[str, Any],
-    satisfied: Callable[[FieldInfo, Any], bool],
-) -> dict[str, str]:
-    wanted: dict[tuple[str, str], dict[Any, list[str]]] = {}
-    for info in fields:
-        value = data.get(info.name)
-        if info.type is not FieldType.FK or info.relation is None or value is None or satisfied(info, value):
-            continue
-        by_value = wanted.setdefault((info.relation.target, info.relation.target_pk), {})
-        by_value.setdefault(value, []).append(info.name)
-    errors = {}
-    for (target, target_pk), by_value in wanted.items():
-        found = await _existing(ctx, models, target, target_pk, list(by_value))
-        for value, names in by_value.items():
-            if found is not None and value in found:
+async def _lookups(
+    ctx: Ctx, models: _Models, rows: list[_Row], satisfied: Callable[[int, FieldInfo], bool]
+) -> dict[int, dict[str, str]]:
+    found: dict[int, dict[str, str]] = {position: {} for position in range(len(rows))}
+    targets: dict[tuple[str, str], dict[Any, list[tuple[int, str]]]] = {}
+    unique: dict[tuple[str, str], dict[Any, list[tuple[int, str]]]] = {}
+    for position, row in enumerate(rows):
+        for info in row.fields:
+            value = _plain(row.data.get(info.name))
+            if value is None:
                 continue
-            for name in names:
-                errors[name] = MISSING_TARGET.format(key=printable_line(safe_text(value)))
-    return errors
-
-
-async def _taken(
-    ctx: Ctx, models: _Models, key: str, fields: list[FieldInfo], data: dict[str, Any], own_pk: Any
-) -> dict[str, str]:
-    errors = {}
-    model = models.info(key).model
-    for info in fields:
-        value = data.get(info.name)
-        if not info.unique or info.pk or info.type in _UNCHECKED_UNIQUE or value is None:
-            continue
-        query = Query(filters=[Filter(info.name, "eq", value)], search=[], ordering=[], joins=[])
-        try:
-            rows = await ctx.adapter.query(model, query, 0, 2)
-        except RejectedValue:
-            continue
-        if any(ctx.adapter.pk_of(row) != own_pk for row in rows):
-            errors[info.name] = TAKEN
-    return errors
+            if info.type is FieldType.FK and info.relation is not None and not satisfied(position, info):
+                group = targets.setdefault((info.relation.target, info.relation.target_pk), {})
+                group.setdefault(value, []).append((position, info.name))
+            if info.unique and not info.pk and info.type not in _UNCHECKED_UNIQUE:
+                unique.setdefault((row.key, info.name), {}).setdefault(value, []).append((position, info.name))
+    for (target, target_pk), by_value in targets.items():
+        pairs = await _found(ctx, models, target, target_pk, list(by_value))
+        present = {value for value, _ in pairs or []}
+        for value, users in by_value.items():
+            if pairs is not None and value in present:
+                continue
+            for position, name in users:
+                found[position][name] = MISSING_TARGET.format(key=printable_line(safe_text(value)))
+    for (key, name), by_value in unique.items():
+        pairs = await _found(ctx, models, key, name, list(by_value))
+        holders: dict[Any, set[Any]] = {}
+        for value, pk in pairs or []:
+            holders.setdefault(value, set()).add(pk)
+        for value, users in by_value.items():
+            for position, field_name in users:
+                if holders.get(value, set()) - {rows[position].pk}:
+                    found[position][field_name] = TAKEN
+    return found
 
 
 @dataclass(frozen=True)
@@ -218,16 +222,17 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
     current = {info.name: info for info in admin.fields if info.type not in _SKIPPED_KINDS}
     position = {info.name: index for index, info in enumerate(admin.fields)}
     writable = {
-        field.info.name: field
+        field.info.name
         for field in form_fields(admin, admin.sensitive, is_new=False, view_only=False)
         if not field.readonly
     }
     stored = change.changes if isinstance(change.changes, dict) else {}
     names = _stored_names(change, position)
+    raw = ctx.adapter.to_dict(obj)
+    convert = _converter(ctx)
     reasons: dict[str, str] = {}
     errors: dict[str, str] = {}
-    texts: dict[str, str] = {}
-    candidates: list[FormField] = []
+    values: dict[str, Any] = {}
     for name in names:
         entry = stored[name]
         info = current.get(name)
@@ -241,23 +246,18 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
             errors[name] = UNREADABLE
         else:
             try:
-                texts[name] = stored_text(info, entry["old"])
+                value = stored_value(info, entry["old"], convert)
             except ValueError as exc:
                 errors[name] = str(exc)
                 continue
-            candidates.append(writable[name])
-    raw = ctx.adapter.to_dict(obj)
-    initial = initial_values(candidates, raw, zone)
-    result = parse_form(candidates, texts, initial, zone, field_zones(candidates, raw, zone))
-    resolve_fk_values(candidates, result, views_form._key_converter(ctx))
-    errors.update(result.errors)
-    for field in candidates:
-        if field.info.name not in result.data and field.info.name not in errors:
-            reasons[field.info.name] = UNCHANGED_REASON
-    fields = [field.info for field in candidates]
-    errors.update(await _missing_targets(ctx, models, fields, result.data, lambda info, value: False))
-    errors.update(await _taken(ctx, models, admin.info.key, fields, result.data, ctx.adapter.pk_of(obj)))
-    data = {name: value for name, value in result.data.items() if name not in errors}
+            if same_value(info, value, raw.get(info.column)):
+                reasons[name] = UNCHANGED_REASON
+            else:
+                values[name] = value
+    subject = _Row(None, admin.info.key, ctx.adapter.pk_of(obj), [current[name] for name in values], data=values)
+    checked = await _lookups(ctx, models, [subject], lambda position, info: False)
+    errors.update(checked[0])
+    data = {name: value for name, value in values.items() if name not in errors}
     reprs = await ctx.adapter.fk_reprs(obj)
     rows = []
     for name in names:
@@ -265,7 +265,6 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
         hidden = reasons.get(name) == SENSITIVE_REASON
         entry = stored[name]
         old = entry.get("old") if isinstance(entry, dict) else None
-        kind = _stored_kind(change, name, info)
         if hidden or info is None:
             shown_now = ""
         else:
@@ -277,7 +276,7 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
             RevertRow(
                 label=_stored_label(change, name, info),
                 current=shown_now,
-                target="" if hidden else display_value(old, kind, zone),
+                target="" if hidden else display_value(old, _stored_kind(change, name, info), zone),
                 note=error or reasons.get(name) or WRITES,
                 hidden=hidden,
                 removed=info is None,
@@ -383,19 +382,6 @@ class ReferenceView:
 
 
 @dataclass
-class _Row:
-    change: ChangeRecord
-    key: str
-    pk: Any
-    fields: list[FieldInfo]
-    labels: dict[str, str] = field(default_factory=dict)
-    data: dict[str, Any] = field(default_factory=dict)
-    problems: list[str] = field(default_factory=list)
-    values: list[ValueRow] = field(default_factory=list)
-    asked: list[FormField] = field(default_factory=list)
-
-
-@dataclass
 class _Reference:
     change: ChangeRecord
     key: str
@@ -403,8 +389,10 @@ class _Reference:
     info: FieldInfo
     value: Any
     cleared: Any
+    old: Any = None
     problem: str | None = None
     skip: str | None = None
+    note: str = PUT_BACK
 
 
 @dataclass
@@ -413,10 +401,19 @@ class _Checked:
     plan: InsertPlan | None
 
 
-def _change_text(change: ChangeRecord) -> str:
-    if change.object_repr:
-        return short_repr(printable_line(change.object_repr))
-    return f"#{printable_line(safe_text(change.object_pk))}"
+@dataclass
+class _Part:
+    rows: list[_Row] = field(default_factory=list)
+    references: list[_Reference] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def applicable(self) -> list[_Reference]:
+        return [reference for reference in self.references if reference.skip is None]
+
+    @property
+    def present(self) -> bool:
+        return bool(self.rows or self.applicable)
 
 
 def _key_text(value: Any) -> str:
@@ -443,18 +440,35 @@ def _reason(sensitive: bool, present: bool) -> str:
     return "This field type cannot be restored"
 
 
-def _counted(count: int, one: str, many: str) -> str:
+def _plural(count: int, one: str, many: str) -> str:
     return f"the {one}" if count == 1 else f"the {count} {many}"
 
 
-def _related_text(rows: int, references: int) -> str:
-    parts = []
-    if rows:
-        parts.append(f"restore {_counted(rows, 'row removed with it', 'rows removed with it')}")
-    if references:
-        cleared = "reference that was cleared" if references == 1 else "references that were cleared"
-        parts.append(f"put back {_counted(references, cleared, cleared)}")
-    return "Also " + " and ".join(parts)
+def _references_text(count: int, which: str) -> str:
+    return "put back " + _plural(
+        count, f"reference to {which} that was cleared", f"references to {which} that were cleared"
+    )
+
+
+def _closure_text(part: _Part) -> str:
+    pieces = []
+    if part.rows:
+        pieces.append(f"restore {_plural(len(part.rows), 'row removed with it', 'rows removed with it')}")
+    if part.applicable:
+        which = "it" if not part.rows else "them"
+        pieces.append(_references_text(len(part.applicable), which))
+    return "Also " + " and ".join(pieces)
+
+
+def _others_text(part: _Part) -> str:
+    pieces = []
+    if part.rows:
+        one = "other row that action deleted independently of this one"
+        many = "other rows that action deleted independently of this one"
+        pieces.append(f"restore {_plural(len(part.rows), one, many)}")
+    if part.applicable:
+        pieces.append(_references_text(len(part.applicable), "them"))
+    return "Also " + " and ".join(pieces)
 
 
 class _Restore:
@@ -470,47 +484,78 @@ class _Restore:
         self.change = change
         self.models = _Models(self.ctx)
         self.zone = self.ctx.site.zone
-        self.deleted = self._deleted()
+        self.deletes = [
+            change
+            for change in entry.changes
+            if change.op == "delete" and isinstance(change.model_key, str) and isinstance(change.object_pk, str)
+        ]
+        self.index = self._index()
 
-    def _deleted(self) -> set[tuple[str, str, str]]:
-        found = set()
-        for change in self.entry.changes:
-            if change.op == "delete" and isinstance(change.model_key, str) and isinstance(change.snapshot, dict):
+    def _index(self) -> dict[tuple[str, str, str], int]:
+        index: dict[tuple[str, str, str], int] = {}
+        for position, change in enumerate(self.deletes):
+            if isinstance(change.snapshot, dict):
                 for name, value in change.snapshot.items():
-                    found.add((change.model_key, safe_text(name), _key_text(value)))
-        return found
+                    index.setdefault((change.model_key, safe_text(name), _key_text(value)), position)
+        return index
 
-    def plural(self, key: str) -> str:
+    def fields(self, key: str) -> list[FieldInfo]:
         try:
-            return self.models.plural(key)
+            return self.models.fields(key)
         except KeyError:
-            return key
+            return []
+
+    def visible(self, key: str) -> BoundAdmin | None:
+        target = self.models.admin(key)
+        return target if target is not None and target.options.has_view_permission(self.request) else None
+
+    def name(self, key: str) -> str:
+        target = self.visible(key)
+        return target.label_plural if target is not None else printable_line(key)
 
     def subject(self, change: ChangeRecord) -> str:
-        return f"{self.plural(change.model_key)} {_change_text(change)}"
+        key = printable_line(safe_text(change.object_pk))
+        if self.visible(change.model_key) is None:
+            return f"{printable_line(change.model_key)} #{key}"
+        text = short_repr(printable_line(change.object_repr)) if change.object_repr else f"#{key}"
+        return f"{self.name(change.model_key)} {text}"
+
+    def text(self, change: ChangeRecord) -> str:
+        key = printable_line(safe_text(change.object_pk))
+        if self.visible(change.model_key) is None or not change.object_repr:
+            return f"#{key}"
+        return short_repr(printable_line(change.object_repr))
 
     def admin_problem(self, key: str) -> str | None:
         target = self.models.admin(key)
         if target is None:
-            return f"{key} is not in the panel, so its rows cannot be restored here."
+            return f"{printable_line(key)} is not in the panel, so its rows cannot be restored here."
         options = target.options
-        plural = target.label_plural
         if not options.has_view_permission(self.request) or not options.has_add_permission(self.request):
-            return f"You are not allowed to add {plural.lower()}."
+            name = target.label_plural.lower() if self.visible(key) is not None else printable_line(key)
+            return f"You are not allowed to add {name}."
         if _object_dependent_view(target):
-            return f"{plural} limit their rows per user, so their deleted rows cannot be restored here."
-        if views_form._overridden(target):
-            return OWN_SAVE.format(plural=plural)
+            return f"{target.label_plural} limit their rows per user, so their deleted rows cannot be restored here."
+        if own_save(target):
+            return OWN_SAVE.format(plural=target.label_plural)
         return None
 
-    def row(self, change: ChangeRecord, pk: Any, asking: bool) -> _Row:
+    def add_form(self, key: str) -> set[str]:
+        target = self.models.admin(key)
+        if target is None:
+            return set()
+        fields = form_fields(target, target.sensitive, is_new=True, view_only=False)
+        return {field.info.name for field in fields if not field.readonly}
+
+    def row(self, change: ChangeRecord, pk: Any) -> _Row:
         key = change.model_key
-        fields = [info for info in self.models.fields(key) if info.type not in _SKIPPED_KINDS]
+        fields = [info for info in self.fields(key) if info.type not in _SKIPPED_KINDS]
         row = _Row(change, key, pk, fields)
+        config = self.ctx.config
         sensitive = self.ctx.site.sensitive_fields(key)
+        editable = self.add_form(key)
         snapshot = change.snapshot if isinstance(change.snapshot, dict) else {}
-        parsed: list[FormField] = []
-        texts: dict[str, str] = {}
+        convert = _converter(self.ctx)
         for info in fields:
             name = info.name
             label = _stored_label(change, name, info)
@@ -525,24 +570,25 @@ class _Restore:
             shown = "" if hidden or not present else display_value(stored, _stored_kind(change, name, info), self.zone)
             if present and not hidden and info.type is not FieldType.UNSUPPORTED:
                 try:
-                    texts[name] = stored_text(info, stored)
+                    value = stored_value(info, stored, convert)
                 except ValueError as exc:
                     row.problems.append(f"{label}: {exc}")
                     row.values.append(ValueRow(label, shown, str(exc), False, False))
                     continue
-                parsed.append(writable_field(info))
-                row.values.append(ValueRow(label, shown, "", False, False))
+                note = "" if name in editable else NOT_IN_FORM
+                if key == config.user_model and name == config.access_flag and value is True and name not in editable:
+                    value = False
+                    note = FLAG_KEPT_OFF
+                row.data[name] = value
+                row.values.append(ValueRow(label, shown, note, False, False))
                 continue
             reason = _reason(hidden, present)
             if info.nullable or info.has_default:
                 row.values.append(ValueRow(label, shown, _unstored(reason, info), hidden, False))
-            elif asking and info.type is not FieldType.UNSUPPORTED:
-                row.asked.append(writable_field(info, is_new=True))
-                row.values.append(ValueRow(label, shown, f"{reason}; enter a value below.", hidden, False))
-            else:
-                message = f"{reason}, and the field is required."
-                row.problems.append(f"{label}: {message}")
-                row.values.append(ValueRow(label, shown, message, hidden, False))
+                continue
+            message = f"{reason}, and the field is required and has no default."
+            row.problems.append(f"{label}: {message}")
+            row.values.append(ValueRow(label, shown, message, hidden, False))
         known = {info.name for info in fields}
         for name, stored in snapshot.items():
             if not isinstance(name, str) or name in known:
@@ -552,98 +598,131 @@ class _Restore:
             shown = "" if hidden else display_value(stored, _stored_kind(change, name, None), self.zone)
             row.problems.append(f"{label}: {REMOVED_REASON}")
             row.values.append(ValueRow(label, shown, REMOVED_REASON, hidden, True))
-        result = parse_form(parsed, texts, None, self.zone)
-        resolve_fk_values(parsed, result, views_form._key_converter(self.ctx))
-        row.problems.extend(f"{row.labels.get(name, name)}: {message}" for name, message in result.errors.items())
-        row.data.update(result.data)
         return row
 
-    def related(self) -> tuple[list[_Row], list[_Reference], list[str]]:
-        problems: list[str] = []
-        rows: list[_Row] = []
-        checked: dict[str, str | None] = {}
-        for change in self.entry.changes:
-            if change.op != "delete" or change is self.change or not isinstance(change.model_key, str):
+    def parents(self, position: int) -> set[int]:
+        change = self.deletes[position]
+        snapshot = change.snapshot if isinstance(change.snapshot, dict) else {}
+        found = set()
+        for info in self.fields(change.model_key):
+            stored = snapshot.get(info.name)
+            if info.type is not FieldType.FK or info.relation is None:
                 continue
+            if not isinstance(stored, dict) or "pk" not in stored:
+                continue
+            parent = self.index.get((info.relation.target, info.relation.target_pk, _key_text(stored)))
+            if parent is not None and parent != position:
+                found.add(parent)
+        return found
+
+    def closure(self) -> set[int]:
+        start = next(position for position, change in enumerate(self.deletes) if change is self.change)
+        members = {start}
+        parents = {position: self.parents(position) for position in range(len(self.deletes))}
+        grown = True
+        while grown:
+            grown = False
+            for position in range(len(self.deletes)):
+                if position not in members and parents[position] & members:
+                    members.add(position)
+                    grown = True
+        return members
+
+    def parts(self) -> tuple[_Part, _Part, list[ReferenceView]]:
+        members = self.closure()
+        closure, others = _Part(), _Part()
+        checked: dict[str, str | None] = {}
+        for position, change in enumerate(self.deletes):
+            if change is self.change:
+                continue
+            part = closure if position in members else others
             key = change.model_key
             if key not in checked:
                 checked[key] = self.admin_problem(key)
-                if checked[key] is not None:
-                    problems.append(checked[key])
+            if checked[key] is not None and checked[key] not in part.problems:
+                part.problems.append(checked[key])
             try:
                 pk = self.ctx.adapter.parse_pk(self.models.info(key).model, change.object_pk)
             except (KeyError, ValueError, TypeError):
-                problems.append(f"{self.subject(change)}: its key cannot be read.")
+                part.problems.append(f"{self.subject(change)}: its key cannot be read.")
                 continue
-            row = self.row(change, pk, asking=False)
-            problems.extend(f"{self.subject(change)}: {problem}" for problem in row.problems)
-            rows.append(row)
-        references = []
+            row = self.row(change, pk)
+            part.problems.extend(f"{self.subject(change)}: {problem}" for problem in row.problems)
+            part.rows.append(row)
+        unstored: list[ReferenceView] = []
+        deleted_models = {change.model_key for change in self.deletes}
         for change in self.entry.changes:
-            if change.op == "update" and isinstance(change.model_key, str) and isinstance(change.changes, dict):
-                references.extend(self.references(change))
-        return rows, references, problems
+            if change.op != "update" or not isinstance(change.model_key, str) or not isinstance(change.changes, dict):
+                continue
+            for reference in self.references(change, unstored, deleted_models):
+                relation = reference.info.relation
+                target = self.index[(relation.target, relation.target_pk, _key_text(reference.old))]
+                (closure if target in members else others).references.append(reference)
+        return closure, others, unstored
 
-    def references(self, change: ChangeRecord) -> list[_Reference]:
+    def references(
+        self, change: ChangeRecord, unstored: list[ReferenceView], deleted_models: set[str]
+    ) -> list[_Reference]:
         key = change.model_key
         try:
             fields = {info.name: info for info in self.models.fields(key)}
             pk = self.ctx.adapter.parse_pk(self.models.info(key).model, change.object_pk)
         except (KeyError, ValueError, TypeError):
             return []
+        sensitive = self.ctx.site.sensitive_fields(key)
+        convert = _converter(self.ctx)
         found = []
         for name, entry in change.changes.items():
             info = fields.get(name)
             if info is None or info.type is not FieldType.FK or info.relation is None:
                 continue
+            if name in sensitive or _marked_sensitive(change, name, entry, info):
+                if info.relation.target in deleted_models:
+                    text = f"{self.subject(change)}: {self.field_label(change, info)}"
+                    unstored.append(ReferenceView(text, "Not stored, so it cannot be put back."))
+                continue
             old = entry.get("old") if isinstance(entry, dict) else None
             if not isinstance(old, dict) or "pk" not in old:
                 continue
-            if (info.relation.target, info.relation.target_pk, _key_text(old)) not in self.deleted:
+            if (info.relation.target, info.relation.target_pk, _key_text(old)) not in self.index:
                 continue
-            reference = _Reference(change, key, pk, info, None, _cleared(entry.get("new")))
+            reference = _Reference(change, key, pk, info, None, _cleared(entry.get("new")), old)
             try:
-                text = stored_text(info, old)
+                reference.value = stored_value(info, old, convert)
             except ValueError:
-                text = None
-            if text is not None:
-                field_ = writable_field(info)
-                result = parse_form([field_], {name: text}, None, self.zone)
-                resolve_fk_values([field_], result, views_form._key_converter(self.ctx))
-                reference.value = result.data.get(name)
-            if reference.value is None:
                 reference.problem = UNREADABLE
             found.append(reference)
         return found
 
-    async def check_references(self, references: list[_Reference]) -> list[str]:
-        problems = []
+    def field_label(self, change: ChangeRecord, info: FieldInfo) -> str:
+        return info.label if self.visible(change.model_key) is not None else printable_line(info.name)
+
+    async def check_references(self, part: _Part) -> None:
         by_key: dict[str, list[_Reference]] = {}
-        for reference in references:
+        for reference in part.references:
             by_key.setdefault(reference.key, []).append(reference)
         for key, group in by_key.items():
             current = await self.models.fetch(key, list(dict.fromkeys(reference.pk for reference in group)))
             for reference in group:
                 obj = current.get(reference.pk)
                 if obj is None:
-                    reference.skip = "Skipped: that row no longer exists."
+                    reference.skip = GONE_SINCE
                     continue
                 now = self.ctx.adapter.to_dict(obj).get(reference.info.column)
                 if (now is None) != (reference.cleared is None) or safe_text(now) != safe_text(reference.cleared):
-                    reference.skip = "Skipped: it has been set again since."
+                    reference.skip = SET_SINCE
                     continue
                 if reference.problem is None:
                     reference.problem = await self.reference_problem(reference, obj)
                 if reference.problem is not None:
-                    subject = f"{self.subject(reference.change)}: {reference.info.label}"
-                    problems.append(f"{subject}: {reference.problem}")
-        return problems
+                    subject = f"{self.subject(reference.change)}: {self.field_label(reference.change, reference.info)}"
+                    part.problems.append(f"{subject}: {reference.problem}")
 
     async def reference_problem(self, reference: _Reference, obj: Any) -> str | None:
         target = self.models.admin(reference.key)
         if target is None:
-            return f"{reference.key} is not in the panel, so it cannot be changed here."
-        if views_form._overridden(target):
+            return f"{printable_line(reference.key)} is not in the panel, so it cannot be changed here."
+        if own_save(target):
             return f"{target.label_plural} are saved by their own save_model."
         if not target.options.has_view_permission(self.request):
             return "You are not allowed to change it."
@@ -651,51 +730,60 @@ class _Restore:
             return "It is outside the rows you can change."
         if not target.options.has_change_permission(self.request, obj):
             return "You are not allowed to change it."
+        writable = {
+            field.info.name
+            for field in form_fields(target, target.sensitive, is_new=False, view_only=False)
+            if not field.readonly
+        }
+        if reference.info.name not in writable:
+            reference.note = PUT_BACK_DIRECTLY
         return None
 
     async def check(self, rows: list[_Row]) -> _Checked:
-        problems: list[str] = []
         index: dict[tuple[str, str, str], int] = {}
         for position, row in enumerate(rows):
             for name, value in row.data.items():
                 if value is not None:
-                    index.setdefault((row.key, name, safe_text(value)), position)
+                    index.setdefault((row.key, name, safe_text(_plain(value))), position)
         found: dict[int, list[str]] = {position: list(row.problems) for position, row in enumerate(rows)}
         by_key: dict[str, list[int]] = {}
         for position, row in enumerate(rows):
             by_key.setdefault(row.key, []).append(position)
         for key, positions in by_key.items():
             pk_name = next(info.name for info in rows[positions[0]].fields if info.pk)
-            keys = [rows[position].pk for position in positions]
-            present = await _existing(self.ctx, self.models, key, pk_name, keys)
+            pairs = await _found(self.ctx, self.models, key, pk_name, [rows[position].pk for position in positions])
+            present = {pk for _, pk in pairs or []}
             for position in positions:
-                if present is not None and rows[position].pk in present:
+                if rows[position].pk in present:
                     text = printable_line(safe_text(rows[position].pk))
                     found[position].append(f"A row with the key {text} exists again.")
-        pendings = []
-        for position, row in enumerate(rows):
-            needs = {}
+        needs: list[dict[str, int]] = []
+        for row in rows:
+            wanted = {}
             for info in row.fields:
                 value = row.data.get(info.name)
                 if info.type is FieldType.FK and info.relation is not None and value is not None:
-                    target = index.get((info.relation.target, info.relation.target_pk, safe_text(value)))
+                    target = index.get((info.relation.target, info.relation.target_pk, safe_text(_plain(value))))
                     if target is not None:
-                        needs[info.name] = target
-            missing = await _missing_targets(
-                self.ctx, self.models, row.fields, row.data, lambda info, value, needs=needs: info.name in needs
-            )
-            for name, message in missing.items():
-                relation = next(info.relation for info in row.fields if info.name == name)
+                        wanted[info.name] = target
+            needs.append(wanted)
+        checked = await _lookups(self.ctx, self.models, rows, lambda position, info: info.name in needs[position])
+        for position, row in enumerate(rows):
+            for name, message in checked[position].items():
                 hint = ""
-                if (relation.target, relation.target_pk, safe_text(row.data[name])) in self.deleted:
-                    hint = " It was deleted by the same action: restore it together with this row."
+                info = next(item for item in row.fields if item.name == name)
+                if message != TAKEN and info.relation is not None:
+                    target = (info.relation.target, info.relation.target_pk, safe_text(_plain(row.data[name])))
+                    hint = SAME_ACTION if target in self.index else ""
                 found[position].append(f"{row.labels.get(name, name)}: {message}{hint}")
-            taken = await _taken(self.ctx, self.models, row.key, row.fields, row.data, row.pk)
-            found[position].extend(f"{row.labels.get(name, name)}: {message}" for name, message in taken.items())
-            pendings.append(Pending(needs, frozenset(info.name for info in row.fields if info.nullable)))
+        problems: list[str] = []
         for position, row in enumerate(rows):
             prefix = "" if row.change is self.change else f"{self.subject(row.change)}: "
             problems.extend(prefix + problem for problem in found[position])
+        pendings = [
+            Pending(needs[position], frozenset(info.name for info in row.fields if info.nullable))
+            for position, row in enumerate(rows)
+        ]
         plan = insert_order(pendings)
         if plan is None:
             problems.append("These rows refer to each other through required fields, so they cannot be inserted.")
@@ -705,7 +793,7 @@ class _Restore:
         linked = self.models.with_links()
         return any(row.key in linked for row in rows)
 
-    async def apply(self, rows: list[_Row], plan: InsertPlan, references: list[_Reference]) -> None:
+    async def apply(self, rows: list[_Row], plan: InsertPlan, references: list[_Reference]) -> list[_Reference]:
         adapter = self.ctx.adapter
         history = self.ctx.history
         for position in plan.order:
@@ -718,11 +806,21 @@ class _Restore:
             obj = await adapter.get(self.models.info(row.key).model, row.pk)
             await self.write(adapter.update(obj, {name: row.data[name] for name in names}))
         changed = []
+        late = []
         for reference in references:
-            obj = await adapter.get(self.models.info(reference.key).model, reference.pk)
+            model = self.models.info(reference.key).model
+            obj = await adapter.get(model, reference.pk)
+            if obj is None:
+                late.append(reference)
+                continue
             before = history.snapshot(obj)
-            await self.write(adapter.update(obj, {reference.info.name: reference.value}))
-            changed.append((reference, before))
+            written = await self.write(
+                adapter.set_if(model, reference.pk, reference.info.name, reference.cleared, reference.value)
+            )
+            if written:
+                changed.append((reference, before))
+            else:
+                late.append(reference)
         meta = {"restore": _entry_meta(self.entry, self.key, str(self.pk))}
         async with history.action(
             actor=self.ctx.actor,
@@ -738,6 +836,7 @@ class _Restore:
             for reference, before in changed:
                 obj = await adapter.get(self.models.info(reference.key).model, reference.pk)
                 await act.record_update(obj, before=before)
+        return late
 
     async def write(self, pending: Awaitable[Any]) -> Any:
         adapter = self.ctx.adapter
@@ -749,140 +848,143 @@ class _Restore:
             raise _Refused(f"The database rejected this restore: {message}") from None
 
 
-def _asked_views(
-    request: Request, admin: BoundAdmin, key: str, fields: list[FormField], errors: dict[str, str]
-) -> list[Any]:
-    site = ctx_of(request).site
-    page = views_form.FormPage(request, admin, key, fields, None, {}, {}, errors)
-    zones = {field.info.name: site.zone for field in fields}
-    return [replace(page._field(field, {}, {}, zones), autocomplete_url=None, search_hint="") for field in fields]
-
-
 def _groups(restore: _Restore, rows: list[_Row]) -> list[GroupView]:
     grouped: dict[str, list[str]] = {}
     for row in rows:
-        grouped.setdefault(row.key, []).append(_change_text(row.change))
-    return [GroupView(f"{restore.plural(key)} ({len(texts)})", texts) for key, texts in grouped.items()]
+        grouped.setdefault(row.key, []).append(restore.text(row.change))
+    return [GroupView(f"{restore.name(key)} ({len(texts)})", texts) for key, texts in grouped.items()]
 
 
 def _reference_views(restore: _Restore, references: list[_Reference]) -> list[ReferenceView]:
     views = []
     for reference in references:
-        text = f"{restore.subject(reference.change)}: {reference.info.label}"
-        views.append(ReferenceView(text, reference.skip or reference.problem or "Will be put back."))
+        text = f"{restore.subject(reference.change)}: {restore.field_label(reference.change, reference.info)}"
+        views.append(ReferenceView(text, reference.skip or reference.problem or reference.note))
     return views
+
+
+def _new(items: list[str], shown: set[str]) -> list[str]:
+    fresh = [item for item in dict.fromkeys(items) if item not in shown]
+    shown.update(fresh)
+    return fresh
 
 
 async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str) -> Response:
     ctx = ctx_of(request)
     admin = get_admin(request, key)
-    if _object_dependent_view(admin):
+    if _object_dependent_view(admin) or own_save(admin):
         raise HTTPException(404)
-    if not admin.options.has_add_permission(request):
+    if not may_restore(request, admin):
         raise HTTPException(404 if request.method == "GET" else 403)
     try:
         pk = parse_key(request, admin, raw_pk)
     except ValueError:
         raise HTTPException(404) from None
     entry, change = await _entry_change(ctx, key, str(pk), raw_action, "delete")
+    if await ctx.adapter.get(admin.info.model, pk) is not None:
+        raise HTTPException(404)
     restore = _Restore(request, admin, key, pk, entry, change)
-    target = restore.row(change, pk, asking=True)
-    if views_form._overridden(admin):
-        target.problems.append(OWN_SAVE.format(plural=admin.label_plural))
-    others, references, related_problems = restore.related()
-    related_problems.extend(await restore.check_references(references))
-    applicable = [reference for reference in references if reference.skip is None]
-    has_related = bool(others or applicable)
-    posted = request.method == "POST"
-    with_related = has_related and (not posted or ctx.form.get("_related") == "1")
-    field_errors: dict[str, str] = {}
-    if posted and target.asked:
-        result = parse_form(target.asked, ctx.form, None, ctx.site.zone)
-        resolve_fk_values(target.asked, result, views_form._key_converter(ctx))
-        field_errors = result.errors
-        target.data.update(result.data)
+    target = restore.row(change, pk)
+    closure, others, unstored = restore.parts()
+    await restore.check_references(closure)
+    await restore.check_references(others)
     alone = await restore.check([target])
-    together = await restore.check([target, *others]) if has_related else alone
-    together_problems = [*together.problems, *related_problems] if has_related else alone.problems
-    chosen = together if with_related else alone
-    chosen_problems = together_problems if with_related else alone.problems
-    if posted and not chosen_problems and not field_errors and chosen.plan is not None:
-        rows = [target, *others] if with_related else [target]
-        put_back = applicable if with_related else []
-        try:
-            async with ctx.adapter.atomic():
-                await restore.apply(rows, chosen.plan, put_back)
-        except _Refused as refused:
-            chosen_problems = [refused.message]
-        else:
-            message = _restored_message(admin, rows, target, put_back)
-            return _redirect(request, url(request, "m", key, pk, ""), message)
-    sections = _sections(posted, has_related, alone.problems, together_problems, chosen_problems, field_errors)
-    can_submit = not alone.problems or (has_related and not together_problems)
+    with_closure = await restore.check([target, *closure.rows]) if closure.present else alone
+    closure_problems = [*with_closure.problems, *closure.problems] if closure.present else []
+    everything_rows = [target, *closure.rows, *others.rows]
+    everything = await restore.check(everything_rows) if others.present else with_closure
+    everything_problems = [*everything.problems, *closure.problems, *others.problems] if others.present else []
+    posted = request.method == "POST"
+    if posted:
+        want_closure = closure.present and ctx.form.get("_related") == "1"
+        want_others = others.present and ctx.form.get("_others") == "1"
+    else:
+        want_closure = closure.present and (not closure_problems or bool(alone.problems))
+        closure_fails = bool(closure_problems) or not closure.present
+        want_others = others.present and bool(alone.problems) and closure_fails and not everything_problems
+    sections: list[Section] = []
+    if posted:
+        rows = [target, *(closure.rows if want_closure else []), *(others.rows if want_others else [])]
+        put_back = [*(closure.applicable if want_closure else []), *(others.applicable if want_others else [])]
+        chosen = await restore.check(rows)
+        problems = [
+            *chosen.problems,
+            *(closure.problems if want_closure else []),
+            *(others.problems if want_others else []),
+        ]
+        if not problems and chosen.plan is not None:
+            try:
+                async with ctx.adapter.atomic():
+                    late = await restore.apply(rows, chosen.plan, put_back)
+            except _Refused as refused:
+                problems = [refused.message]
+            else:
+                written = len(put_back) - len(late)
+                message = _restored_message(admin, restore.text(change), len(rows) - 1, written, len(late))
+                return _redirect(request, url(request, "m", key, pk, ""), message)
+        sections.append(Section("Nothing was restored:", list(dict.fromkeys(problems))))
+    else:
+        shown: set[str] = set()
+        alone_title = "This object cannot be restored"
+        alone_title += " on its own:" if closure.present else ":"
+        for title, items in (
+            (alone_title, alone.problems),
+            ("Restoring it with the rows removed with it is not possible:", closure_problems),
+            ("Restoring the other rows of that action with it is not possible:", everything_problems),
+        ):
+            fresh = _new(items, shown)
+            if fresh:
+                sections.append(Section(title, fresh))
+    can_submit = (
+        not alone.problems
+        or (closure.present and not closure_problems)
+        or (others.present and not everything_problems)
+    )
     return render(
         request,
         "restore.html",
         400 if posted else 200,
         admin=admin,
         key=key,
-        object_text=_change_text(change),
+        object_text=restore.text(change),
         object_key=printable_line(str(pk)),
         history_link=_history_url(request, key, pk),
         when=_entry_when(request, entry),
         actor=printable_line(entry.actor_repr),
         action_id=entry.action_id,
         values=target.values,
-        asked=_asked_views(request, admin, key, target.asked, field_errors),
-        has_related=has_related,
-        with_related=with_related,
-        related_text=_related_text(len(others), len(applicable)) if has_related else "",
-        related_groups=_groups(restore, others),
-        references=_reference_views(restore, references),
+        has_closure=closure.present,
+        has_others=others.present,
+        with_closure=want_closure,
+        with_others=want_others,
+        closure_text=_closure_text(closure) if closure.present else "",
+        others_text=_others_text(others) if others.present else "",
+        closure_groups=_groups(restore, closure.rows),
+        other_groups=_groups(restore, others.rows),
+        closure_references=_reference_views(restore, closure.references),
+        other_references=_reference_views(restore, others.references),
+        unstored_references=unstored,
         sections=sections,
         can_submit=can_submit,
-        links_note=restore.has_links([target, *others]),
+        links_note=restore.has_links(everything_rows),
         action=url(request, "m", key, pk, "history", entry.action_id, "restore"),
         zone=ctx.site.zone_name,
     )
 
 
-def _sections(
-    posted: bool,
-    has_related: bool,
-    alone: list[str],
-    together: list[str],
-    chosen: list[str],
-    field_errors: dict[str, str],
-) -> list[Section]:
-    if posted:
-        if chosen:
-            return [Section("Nothing was restored:", chosen)]
-        if field_errors:
-            return [Section("Nothing was restored. Please correct the errors below.", [])]
-        return []
-    if not has_related:
-        return [Section("This object cannot be restored:", alone)] if alone else []
-    if together and alone:
-        return [
-            Section("This object cannot be restored with the related rows:", together),
-            Section("Nor on its own:", alone),
-        ]
-    if together:
-        return [Section("The related rows cannot be restored; uncheck the box to restore only this row:", together)]
-    if alone:
-        return [Section("This row cannot be restored on its own; keep the box checked:", alone)]
-    return []
-
-
-def _restored_message(admin: BoundAdmin, rows: list[_Row], target: _Row, references: list[_Reference]) -> str:
-    text = f'{admin.label} "{_change_text(target.change)}" was restored'
-    others = len(rows) - 1
+def _restored_message(admin: BoundAdmin, text: str, others: int, references: int, late: int) -> str:
+    message = f'{admin.label} "{text}" was restored'
     tail = []
     if others:
         tail.append(f"with {'1 related row' if others == 1 else f'{others} related rows'}")
     if references:
-        tail.append(f"{'1 reference' if len(references) == 1 else f'{len(references)} references'} put back")
-    return text + (", " + " and ".join(tail) if tail else "") + "."
+        tail.append(f"{'1 reference' if references == 1 else f'{references} references'} put back")
+    message += (", " + " and ".join(tail) if tail else "") + "."
+    if late == 1:
+        message += " 1 reference had been set again or removed meanwhile and was left as it is."
+    elif late:
+        message += f" {late} references had been set again or removed meanwhile and were left as they are."
+    return message
 
 
 ENTRY_VIEWS: dict[str, Callable[[Request, str, str, str], Awaitable[Response]]] = {

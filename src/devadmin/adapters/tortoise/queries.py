@@ -4,7 +4,7 @@ from typing import Any
 
 from pypika_tortoise import Table
 from pypika_tortoise.functions import Function
-from tortoise.exceptions import ValidationError
+from tortoise.exceptions import OperationalError, ValidationError
 from tortoise.expressions import Q, Subquery
 from tortoise.fields import DecimalField
 from tortoise.models import Model
@@ -267,6 +267,24 @@ async def restore(model: type[Model], data: dict[str, Any]) -> Any:
     return obj
 
 
+async def set_if(model: type[Model], pk: Any, field: str, expected: Any, value: Any) -> bool:
+    info = _fields(model).get(field)
+    if info is None or info.pk or info.type in _NOT_RESTORABLE:
+        raise ValueError(f"{field!r} is not a writable field of {model.__name__}")
+    attribute = model._meta.fields_map[field].source_field if info.type is FieldType.FK else field
+    if value is None and not info.nullable:
+        raise RejectedValue(f"{info.label} is required")
+    condition = {f"{attribute}__isnull": True} if expected is None else {attribute: expected}
+    updated = await model.filter(**{model._meta.pk_attr: pk}, **condition).update(**{attribute: value})
+    return bool(updated)
+
+
+SEQUENCE_REFUSED = (
+    "the key sequence {name} could not be moved past the restored key {key} ({reason}); the database role"
+    " needs the SELECT and UPDATE privileges on that sequence"
+)
+
+
 async def _advance_key_sequence(model: type[Model], key: Any) -> None:
     connection = model._meta.db
     field = model._meta.pk
@@ -278,17 +296,23 @@ async def _advance_key_sequence(model: type[Model], key: Any) -> None:
     if model._meta.schema:
         table = f"{_quoted(model._meta.schema)}.{table}"
     column = model._meta.fields_db_projection[model._meta.pk_attr]
-    found = await connection.execute_query_dict(
-        f"SELECT pg_get_serial_sequence({_literal(table)}, {_literal(column)}) AS name"
-    )
-    name = found[0]["name"] if found else None
-    if not name:
-        return
-    state = await connection.execute_query_dict(f"SELECT last_value, is_called FROM {name}")
-    last, called = state[0]["last_value"], state[0]["is_called"]
-    following = last + 1 if called else last
-    if key >= following:
-        await connection.execute_query(f"SELECT setval({_literal(name)}, {int(key)}, true)")
+    number = int(key)
+    name = None
+    try:
+        found = await connection.execute_query_dict(
+            f"SELECT s.name, pg_sequence_last_value(s.name::regclass) AS last FROM"
+            f" (SELECT pg_get_serial_sequence({_literal(table)}, {_literal(column)}) AS name) AS s"
+        )
+        name = found[0]["name"] if found else None
+        if not name or (found[0]["last"] is not None and number <= found[0]["last"]):
+            return
+        await connection.execute_query(
+            f"SELECT setval({_literal(name)}, GREATEST({number}, last_value), true) FROM {name}"
+            f" WHERE {number} >= CASE WHEN is_called THEN last_value + 1 ELSE last_value END"
+        )
+    except OperationalError as exc:
+        reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+        raise RejectedValue(SEQUENCE_REFUSED.format(name=name or table, key=number, reason=reason)) from None
 
 
 def _quoted(name: str) -> str:
