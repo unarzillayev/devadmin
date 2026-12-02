@@ -266,6 +266,12 @@ async def test_repr_skips_a_blank_naming_field(kinds_db, adapter, blank):
     assert adapter.repr_of(row) == "Titled"
 
 
+async def test_repr_never_uses_a_sensitive_field(kinds_db, adapter):
+    row = await Headline.create(name="Named", title="Titled")
+    adapter.hide_from_names({"kinds.Headline": {"name", "title"}})
+    assert adapter.repr_of(row) == f"Headline #{row.pk}"
+
+
 async def test_repr_ignores_an_enum_code_field(kinds_db, adapter):
     row = await Headline.create(name=" ", title="", code=Shade.red, label="Labelled")
     assert adapter.repr_of(row) == "Labelled"

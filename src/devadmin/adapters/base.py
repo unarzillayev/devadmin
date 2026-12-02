@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -170,3 +171,5 @@ class Adapter(Protocol):
     def pk_of(self, obj: Any) -> Any: ...
 
     def repr_of(self, obj: Any) -> str: ...
+
+    def hide_from_names(self, sensitive: Mapping[str, set[str]]) -> None: ...

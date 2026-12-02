@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
@@ -35,6 +36,9 @@ class TortoiseAdapter:
 
     def repr_of(self, obj: Any) -> str:
         return introspect.repr_of(obj)
+
+    def hide_from_names(self, sensitive: Mapping[str, set[str]]) -> None:
+        introspect.hide_from_names(sensitive)
 
     def rejection_message(self, exc: BaseException) -> str:
         lines = [line.strip() for line in str(exc).splitlines() if line.strip()]

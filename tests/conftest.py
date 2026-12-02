@@ -467,3 +467,12 @@ async def make_kinds_logged_in(kinds_db, make_config):
         for client in clients:
             await client.aclose()
         devadmin.history.bind(None)
+
+
+@pytest.fixture(autouse=True)
+def _forget_hidden_names():
+    from devadmin.adapters.tortoise import introspect
+
+    introspect._unnamed.clear()
+    yield
+    introspect._unnamed.clear()

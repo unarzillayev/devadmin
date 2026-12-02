@@ -1,5 +1,6 @@
 import re
 import uuid
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
@@ -182,10 +183,19 @@ def to_dict(obj: Model) -> dict[str, Any]:
 _NAMING_FIELDS = ("name", "title", "full_name", "email", "username", "code", "slug", "label", "number")
 
 
+_unnamed: dict[str, frozenset[str]] = {}
+
+
+def hide_from_names(sensitive: Mapping[str, set[str]]) -> None:
+    for key, names in sensitive.items():
+        _unnamed[key] = frozenset(names)
+
+
 def _naming_value(obj: Model) -> str | None:
     fields = type(obj)._meta.fields_map
+    hidden = _unnamed.get(model_key(type(obj)), frozenset())
     for name in _NAMING_FIELDS:
-        field = fields.get(name)
+        field = None if name in hidden else fields.get(name)
         if isinstance(field, CharField) and not isinstance(field, CharEnumFieldInstance):
             value = getattr(obj, name, None)
             if isinstance(value, str) and value.strip():

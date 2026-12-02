@@ -141,6 +141,7 @@ class Site:
             key: {name for name in fields if patterns and any(pattern in name.lower() for pattern in patterns)}
             for key, fields in schema.items()
         }
+        config.adapter.hide_from_names(sensitive)
         errors.extend(_config_errors(config, schema))
         for key in exclude_models:
             if key not in schema:

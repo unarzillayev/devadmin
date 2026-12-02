@@ -839,6 +839,9 @@ class FakeAdapter:
     def describe(self, model):
         return FAKE_SCHEMA[model]
 
+    def hide_from_names(self, sensitive):
+        pass
+
 
 def _fake_site(overrides=None) -> Site:
     config = AdminConfig(
