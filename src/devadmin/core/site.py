@@ -284,6 +284,8 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
                 errors.append(
                     f"AdminConfig.{option}: must be a {expected} field, {config.user_model}.{name} is {field.type}"
                 )
+    if not callable(getattr(config.adapter, "query_keys", None)):
+        errors.append("AdminConfig.adapter: must provide query_keys(model, query, limit)")
     if not isinstance(config.secret_key, str) or len(config.secret_key) < 16:
         errors.append("AdminConfig.secret_key: must be a string of at least 16 characters")
     for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows", "max_export_rows"):

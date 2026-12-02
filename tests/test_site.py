@@ -1267,3 +1267,20 @@ def test_a_missing_time_zone_database_is_named(db, make_site, monkeypatch):
         "AdminConfig.timezone: no time zone database found; install the tzdata package"
     ]
     assert make_site(timezone="UTC").zone_name == "UTC"
+
+
+def test_an_adapter_without_query_keys_stops_startup():
+    class OldAdapter(FakeAdapter):
+        query_keys = None
+
+    config = AdminConfig(
+        adapter=OldAdapter(),
+        user_model="fake.Account",
+        login_field="email",
+        password_field="password_hash",
+        verify_password=lambda plain, hashed: False,
+        secret_key="fake-secret-key-0123456789",
+    )
+    with pytest.raises(ConfigError) as caught:
+        Site(config).build()
+    assert str(caught.value).splitlines() == ["AdminConfig.adapter: must provide query_keys(model, query, limit)"]

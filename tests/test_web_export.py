@@ -11,13 +11,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from devadmin import ModelAdmin, display
+from devadmin import ModelAdmin, SimpleFilter, display
 from devadmin.adapters.base import Filter
 from devadmin.adapters.tortoise.models import DevadminAction
 from devadmin.core import export as export_module
 from devadmin.core.export import ExportFailed
 from tests.app.admin import BookAdmin
-from tests.app.kinds import Gadget, Level
+from tests.app.kinds import CharKey, Gadget, Level
 from tests.app.models import Account, Author, Book, Status
 from tests.conftest import login
 from tests.test_web_history import entries_of
@@ -189,6 +189,7 @@ def spy_queries(monkeypatch, adapter, before=None):
 
 
 async def test_keys_are_read_once_and_rows_in_batches_by_key(logged_in, books, monkeypatch):
+    assert export_module.EXPORT_BATCH == 900
     monkeypatch.setattr(export_module, "EXPORT_BATCH", 2)
     adapter = logged_in.devadmin.adapter
     keys_calls = []
@@ -522,11 +523,6 @@ async def test_bad_parameters_are_refused_as_on_the_list(logged_in, books, adapt
     assert await adapter.history.recent(0, 10) == []
 
 
-class HiddenAuthorAdmin(ModelAdmin):
-    def has_view_permission(self, request, obj=None):
-        return False
-
-
 async def test_an_export_is_recorded_once_when_it_starts(logged_in, books, adapter, superuser):
     params = {"q": "a", "status": "published", "o": "2"}
     rows = rows_of(await logged_in.get(EXPORT, params=params))
@@ -789,3 +785,73 @@ async def test_a_date_time_the_zone_cannot_hold_is_exported_in_utc(make_logged_i
     rows = rows_of(await client.get(EXPORT + "?o=1"))
     assert rows[1] == ["Anna Karenina", latest, earliest]
     assert "failed" not in caplog.text
+
+
+async def test_a_row_moved_out_of_the_scope_after_the_keys_are_read_is_left_out(
+    make_logged_in, books, monkeypatch
+):
+    client = make_logged_in(overrides={"models.Book": PublishedOnlyBookAdmin})
+    adapter = client.devadmin.adapter
+    original_keys = type(adapter).query_keys
+    moved = books[0]
+
+    async def then_unpublish(self, model, query, limit):
+        keys = await original_keys(self, model, query, limit)
+        assert moved.id in keys
+        await Book.filter(id=moved.id).update(status=Status.draft)
+        return keys
+
+    monkeypatch.setattr(type(adapter), "query_keys", then_unpublish)
+    rows = rows_of(await client.get(EXPORT, params={"o": "2"}))
+    assert [row[1] for row in rows[1:]] == ["Anna Karenina", "Crime and Punishment"]
+
+
+async def test_non_integer_keys_keep_the_list_order_across_batches(make_kinds_logged_in, monkeypatch):
+    monkeypatch.setattr(export_module, "EXPORT_BATCH", 2)
+    for code in ["e", "b", "d", "a", "c"]:
+        await Gadget.create(code=f"g-{code}")
+        await CharKey.create(code=f"k-{code}")
+    gadgets = type("GadgetAdmin", (ModelAdmin,), {"list_display": ["code", "id"]})
+    keys = type("CharKeyAdmin", (ModelAdmin,), {"list_display": ["code"]})
+    client = make_kinds_logged_in(overrides={"kinds.Gadget": gadgets, "kinds.CharKey": keys})
+    for key, params, expected in [
+        ("kinds.Gadget", {"o": "1"}, ["g-a", "g-b", "g-c", "g-d", "g-e"]),
+        ("kinds.Gadget", {"o": "-1"}, ["g-e", "g-d", "g-c", "g-b", "g-a"]),
+        ("kinds.CharKey", {}, ["k-e", "k-d", "k-c", "k-b", "k-a"]),
+        ("kinds.CharKey", {"o": "1"}, ["k-a", "k-b", "k-c", "k-d", "k-e"]),
+    ]:
+        rows = rows_of(await client.get(f"/dev-admin/m/{key}/export.csv", params=params))
+        assert [row[0] for row in rows[1:]] == expected
+        listed = selected_keys((await client.get(f"/dev-admin/m/{key}/", params=params)).text)
+        assert [row[-1] for row in rows[1:]] == listed
+
+
+class LongLookupFilter(SimpleFilter):
+    title = "Long"
+    parameter = "long"
+
+    def lookups(self, request):
+        return [("x" * 2000, "Long value")]
+
+    def filters(self, value):
+        return []
+
+
+async def test_the_stored_query_is_bounded(make_logged_in, books, adapter):
+    admin = type("LongFilterBookAdmin", (BookAdmin,), {"list_filter": ["status", LongLookupFilter]})
+    client = make_logged_in(overrides={"models.Book": admin})
+    rows_of(await client.get(EXPORT, params={"long": "x" * 2000, "q": "a"}))
+    [entry] = await adapter.history.recent(0, 10)
+    query = (await DevadminAction.get(id=entry.action_id)).meta["query"]
+    assert query == [["long", "x" * 499 + "\u2026"], ["q", "a"]]
+
+
+def test_stored_query_keeps_at_most_fifty_pairs_of_bounded_text():
+    from devadmin.web.views_export import stored_query
+
+    params = {f"p{index}": "v" * (600 if index == 0 else 1) for index in range(80)}
+    params["n" * 700] = "v"
+    stored = stored_query(params)
+    assert len(stored) == 50 and stored[1] == ["p1", "v"]
+    assert stored[0] == ["p0", "v" * 499 + "\u2026"]
+    assert all(len(name) <= 500 and len(value) <= 500 for name, value in stored)

@@ -18,6 +18,8 @@ from devadmin.web.views_list import row_count, single_values
 logger = logging.getLogger("devadmin")
 
 SLUG_LIMIT = 60
+QUERY_TEXT_LIMIT = 500
+QUERY_PAIRS_LIMIT = 50
 _ACTOR_REPR_LENGTH = 255
 _SLUG = re.compile(r"[^a-z0-9]+")
 _ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
@@ -25,6 +27,14 @@ _ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
 
 def _slug(text: str) -> str:
     return _SLUG.sub("-", text.lower())[:SLUG_LIMIT].strip("-")
+
+
+def _cut(text: str) -> str:
+    return text if len(text) <= QUERY_TEXT_LIMIT else text[: QUERY_TEXT_LIMIT - 1] + "…"
+
+
+def stored_query(params: dict[str, str]) -> list[list[str]]:
+    return [[_cut(name), _cut(value)] for name, value in list(params.items())[:QUERY_PAIRS_LIMIT]]
 
 
 def _filename(admin: BoundAdmin, moment: datetime) -> str:
@@ -91,7 +101,7 @@ async def export_page(request: Request, key: str) -> Response:
             " Narrow the search or the filters and try again.",
         )
         return response
-    meta = {"rows": len(keys), "query": [[name, value] for name, value in kept.items()]}
+    meta = {"rows": len(keys), "query": stored_query(kept)}
     await _record(request, key, {"state": "started", **meta})
     zone = ctx.site.zone
     headers: dict[str, Any] = {

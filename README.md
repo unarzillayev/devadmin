@@ -472,7 +472,7 @@ rows the list shows across all of its pages. The address is
   the time in `timezone`. Only ASCII letters and digits of the label are kept; a label without any
   falls back to the model's class name.
 - The export first reads the primary keys of the matching rows, in the list's order, in one query that
-  selects only the key column. It then loads the rows in batches of 1000 by key, through the same row
+  selects only the key column. It then loads the rows in batches of 900 by key, through the same row
   scope, puts each batch in the order of the keys and streams it to the browser, so the rows are never
   all held in memory. The file is a snapshot of those keys: a row created after the keys were read is
   not in it, a row deleted meanwhile is left out, a row changed meanwhile is written with its new
@@ -488,17 +488,18 @@ rows the list shows across all of its pages. The address is
   refused with 403 and nothing is recorded, so a page on another site or a sibling subdomain cannot
   start an export with the user's cookie. A request without the header (an older browser, a script)
   is not refused for that reason.
-- Sensitive fields cannot be named as columns, so their values are never read for an export. Method
-  columns and the names of related rows are your own code (`__str__`, the methods of the admin class)
-  and are exported exactly as the list shows them; whatever they return ends up in the file.
+- Sensitive fields cannot be named as columns, so their values are never written into an export,
+  although the rows are loaded whole, as for the list. Method columns and the names of related rows
+  are your own code (`__str__`, the methods of the admin class) and are exported exactly as the list
+  shows them; whatever they return ends up in the file.
 - Every export is recorded in history when it starts, before the first byte is sent, as an action of
-  kind `export` with no object changes and an empty summary. `meta` holds `model`, `state`
-  (`started`), `rows` (the number of keys read) and `query`, the list parameters as `[name, value]`
-  pairs exactly as given. Recent actions builds the text from `meta` for each viewer: a user who may
-  view the model reads, for example, `Export of 3 rows of Orders started (q=A-1&status=paid)`; a user
-  who may not, or for whom the model is excluded or gone, reads only `Export of models.Order started`,
-  without the row count or the parameters, the same way change lines of such a model show only its
-  key.
+  kind `export` with no object changes and an empty summary. `meta` holds `model`, `state` (`started`),
+  `rows` (the number of keys read) and `query`, the list parameters as `[name, value]` pairs as given,
+  each name and value cut to 500 characters and at most 50 pairs. Recent actions builds the text from
+  `meta` for each viewer: a user who may view the model reads, for example, `Export of 3 rows of Orders
+  started (q=A-1&status=paid)`; a user who may not, or for whom the model is excluded or gone, reads
+  only `Export of models.Order started`, without the row count or the parameters, the same way change
+  lines of such a model show only its key.
 - If reading fails part-way, the error is logged (logger `devadmin`) and the download is broken off
   rather than finished, so the browser reports it as failed; the error text is never written into the
   file. A second `export` action is then recorded with `state` `failed` and `sent`, the number of rows

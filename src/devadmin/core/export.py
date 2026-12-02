@@ -23,8 +23,8 @@ from devadmin.core.listing import (
 
 logger = logging.getLogger("devadmin")
 
-EXPORT_BATCH = 1000
-BOM = "﻿"
+EXPORT_BATCH = 900
+BOM = "\ufeff"
 _ERROR = "(error)"
 _CONTROL_STARTS = ("\t", "\r")
 _FORMULA_CHARACTERS = frozenset("=+-@")
