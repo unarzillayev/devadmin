@@ -270,12 +270,16 @@ def _time_text(value: time) -> str:
 
 def _datetime_text(value: datetime, zone: tzinfo = UTC) -> str:
     if value.tzinfo is not None:
-        try:
-            value = value.astimezone(zone)
-        except OverflowError:
-            pass
+        value = _converted(value, zone) or _converted(value, UTC) or value
     moment = value.replace(tzinfo=None)
     return moment.isoformat(timespec=_timespec(moment))
+
+
+def _converted(value: datetime, zone: tzinfo) -> datetime | None:
+    try:
+        return value.astimezone(zone)
+    except OverflowError:
+        return None
 
 
 def _enum_text(value: Any) -> str:
@@ -417,6 +421,7 @@ def parse_form(
     submitted: Mapping[str, str],
     initial: Mapping[str, str] | None = None,
     zone: tzinfo = UTC,
+    zones: Mapping[str, tzinfo] | None = None,
 ) -> FormResult:
     result = FormResult(data={}, errors={}, raw={})
     for field in fields:
@@ -424,6 +429,7 @@ def parse_form(
             continue
         info = field.info
         name = info.name
+        field_zone = (zones or {}).get(name, zone)
         raw = submitted.get(name)
         if raw is not None and not isinstance(raw, str):
             result.raw[name] = ""
@@ -439,10 +445,10 @@ def parse_form(
             if info.pk and _blank(info, raw):
                 result.errors[name] = REQUIRED
                 continue
-        elif initial is not None and _unchanged(info, raw or "", initial.get(name, ""), zone):
+        elif initial is not None and _unchanged(info, raw or "", initial.get(name, ""), field_zone):
             continue
         try:
-            result.data[name] = parse_field(info, raw, zone)
+            result.data[name] = parse_field(info, raw, field_zone)
         except ValueError as exc:
             result.errors[name] = str(exc)
     return result
@@ -479,13 +485,21 @@ def _value_text(info: FieldInfo, value: Any, zone: tzinfo = UTC) -> str:
         return ""
 
 
+def _raw_value(field: FormField, raw_row: dict[str, Any]) -> Any:
+    info = field.info
+    if field.is_new and info.column not in raw_row:
+        return info.default
+    return raw_row.get(info.column)
+
+
 def initial_values(fields: list[FormField], raw_row: dict[str, Any], zone: tzinfo = UTC) -> dict[str, str]:
-    values = {}
+    return {field.info.name: _value_text(field.info, _raw_value(field, raw_row), zone) for field in fields}
+
+
+def field_zones(fields: list[FormField], raw_row: dict[str, Any], zone: tzinfo) -> dict[str, tzinfo]:
+    zones = {}
     for field in fields:
-        info = field.info
-        if field.is_new and info.column not in raw_row:
-            value = info.default
-        else:
-            value = raw_row.get(info.column)
-        values[info.name] = _value_text(info, value, zone)
-    return values
+        value = _raw_value(field, raw_row)
+        aware = field.info.type is FieldType.DATETIME and isinstance(value, datetime) and value.tzinfo is not None
+        zones[field.info.name] = UTC if aware and _converted(value, zone) is None else zone
+    return zones

@@ -385,7 +385,15 @@ def _cell(value: Any, field: FieldInfo | None, link: bool, zone: tzinfo) -> Cell
     text = display_text(value, field, zone)
     if len(text) > _CELL_LIMIT:
         text = text[: _CELL_LIMIT - 1] + "…"
-    return Cell(text, None, link, isinstance(value, datetime) and value.tzinfo is not None)
+    zoned = isinstance(value, datetime) and value.tzinfo is not None and _in_zone(value, zone) is not None
+    return Cell(text, None, link, zoned)
+
+
+def _in_zone(value: datetime, zone: tzinfo) -> datetime | None:
+    try:
+        return value.astimezone(zone)
+    except OverflowError:
+        return None
 
 
 def display_text(value: Any, field: FieldInfo | None, zone: tzinfo, iso: bool = False) -> str:
@@ -396,9 +404,15 @@ def display_text(value: Any, field: FieldInfo | None, zone: tzinfo, iso: bool = 
     if isinstance(value, Enum):
         return value.name
     if isinstance(value, datetime):
+        suffix = ""
         if value.tzinfo is not None:
-            value = value.astimezone(zone)
-        return value.isoformat() if iso else value.strftime("%Y-%m-%d %H:%M")
+            local = _in_zone(value, zone)
+            if local is None:
+                utc = _in_zone(value, UTC)
+                suffix = " UTC" if utc is not None else f" UTC{value.strftime('%:z')}"
+                local = utc or value
+            value = local
+        return value.isoformat() if iso else value.strftime("%Y-%m-%d %H:%M") + suffix
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):

@@ -1226,3 +1226,24 @@ async def test_a_new_object_reads_its_date_time_in_the_display_zone(make_kinds_l
     response = await post_form(client, f"{GADGET}/add", {**rendered_form(page), "code": "new", "happened_at": "2026-12-01T05:00"})
     assert response.status_code == 303
     assert (await Gadget.get(code="new")).happened_at == datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("zone, moment, shown, typed, expected", [
+    ("Asia/Tashkent", datetime.max.replace(tzinfo=UTC), "9999-12-31T23:59:59.999", "9999-12-31T12:00",
+     datetime(9999, 12, 31, 12, 0, tzinfo=UTC)),
+    ("America/New_York", datetime.min.replace(tzinfo=UTC), "0001-01-01T00:00:00", "0001-01-01T05:00",
+     datetime(1, 1, 1, 5, 0, tzinfo=UTC)),
+])
+async def test_a_date_time_the_zone_cannot_hold_is_edited_in_utc(make_kinds_logged_in, adapter, zone, moment, shown, typed, expected):
+    client = make_kinds_logged_in(timezone=zone)
+    gadget = await Gadget.create(code="g", happened_at=moment)
+    page = await client.get(f"{GADGET}/{gadget.id}/")
+    assert re.search(rf'name="happened_at" value="{shown}">\s*<span class="hint">UTC</span>', page.text)
+    created = re.search(r'<span class="label">Created at</span>\s*<div class="value">([^<]*)</div>', page.text)
+    assert created is not None and created[1].endswith(f" {zone}")
+    form = rendered_form(page)
+    assert (await post_form(client, f"{GADGET}/{gadget.id}/", form)).status_code == 303
+    assert await adapter.history.recent(0, 10) == []
+    response = await post_form(client, f"{GADGET}/{gadget.id}/", {**form, "happened_at": typed})
+    assert response.status_code == 303
+    assert (await Gadget.get(id=gadget.id)).happened_at == expected

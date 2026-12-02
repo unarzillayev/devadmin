@@ -16,6 +16,7 @@ from devadmin.core.listing import (
     ListResult,
     PageInfo,
     build_query,
+    display_text,
     parse_list_params,
     run_list,
 )
@@ -997,3 +998,36 @@ async def test_date_time_fields_follow_the_display_zone(kinds_site, adapter):
     admin = built.get("kinds.Gadget")
     result = await run_list(admin, adapter, parse_list_params(admin, {}), None, THRESHOLD, zone=ZoneInfo("Asia/Tashkent"))
     assert texts(result) == [["g-1", "2026-01-03 03:05"]] and result.zoned
+
+
+class Extremes(ModelAdmin):
+    list_display = ["title", "latest", "earliest"]
+
+    def latest(self, obj):
+        return datetime.max.replace(tzinfo=UTC)
+
+    def earliest(self, obj):
+        return datetime.min.replace(tzinfo=UTC)
+
+
+@pytest.mark.parametrize("zone, latest, earliest", [
+    (ZoneInfo("Asia/Tashkent"), Cell("9999-12-31 23:59 UTC", None, False), Cell("0001-01-01 04:37", None, False)),
+    (ZoneInfo("America/New_York"), Cell("9999-12-31 18:59", None, False), Cell("0001-01-01 00:00 UTC", None, False)),
+])
+async def test_a_date_time_the_zone_cannot_hold_is_shown_in_utc(db, make_site, adapter, books, caplog, zone, latest, earliest):
+    admin = make_site(overrides={"models.Book": Extremes}).get("models.Book")
+    result = await run_list(admin, adapter, parse_list_params(admin, {"o": "1"}), None, THRESHOLD, zone=zone)
+    row = dict(zip(Extremes.list_display, result.cells[0]))
+    assert (row["latest"], row["earliest"]) == (latest, earliest)
+    assert row["latest"].zoned is not latest.text.endswith(" UTC")
+    assert row["earliest"].zoned is not earliest.text.endswith(" UTC")
+    assert "failed" not in caplog.text
+
+
+def test_a_date_time_that_overflows_in_utc_too_keeps_its_own_offset():
+    moment = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5)))
+    assert display_text(moment, None, ZoneInfo("America/New_York")) == "0001-01-01 00:00 UTC+05:00"
+    assert display_text(moment, None, ZoneInfo("America/New_York"), iso=True) == "0001-01-01T00:00:00+05:00"
+    assert display_text(datetime.max.replace(tzinfo=UTC), None, ZoneInfo("Asia/Tashkent"), iso=True) == (
+        "9999-12-31T23:59:59.999999+00:00"
+    )

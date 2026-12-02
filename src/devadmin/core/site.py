@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import UTC, tzinfo
 from typing import TYPE_CHECKING, Any, TypeVar
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from devadmin.adapters.base import FieldInfo, FieldType, ModelInfo
 from devadmin.config import AdminConfig
@@ -106,11 +106,17 @@ def _zone(config: AdminConfig, errors: list[str]) -> tuple[tzinfo, str]:
         return UTC, "UTC"
     if name == "UTC":
         return UTC, name
-    try:
-        return ZoneInfo(name), name
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        errors.append(f"AdminConfig.timezone: unknown time zone {name!r}")
+    known = available_timezones()
+    if not known:
+        errors.append("AdminConfig.timezone: no time zone database found; install the tzdata package")
         return UTC, "UTC"
+    if name in known:
+        try:
+            return ZoneInfo(name), name
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    errors.append(f"AdminConfig.timezone: unknown time zone {name!r}")
+    return UTC, "UTC"
 
 
 class Site:
@@ -201,7 +207,7 @@ class Site:
         configured = list(self.config.groups or {})
         position = {name: index for index, name in enumerate(configured)}
         ordered = sorted(grouped.items(), key=lambda item: (position.get(item[0], len(position)), item[0]))
-        return [(name, sorted(admins, key=lambda admin: admin.label_plural.lower())) for name, admins in ordered]
+        return [(name, sorted(admins, key=lambda admin: admin.label.lower())) for name, admins in ordered]
 
     def _collect_overrides(
         self, registered: Mapping[str, ModelInfo], admin_modules: list[str], errors: list[str]

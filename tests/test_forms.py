@@ -1,3 +1,4 @@
+import dataclasses
 import re
 import uuid
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -13,6 +14,7 @@ from devadmin.adapters.base import FieldInfo, FieldType, Relation
 from devadmin.core.forms import (
     FormField,
     FormResult,
+    field_zones,
     form_fields,
     initial_values,
     parse_field,
@@ -1091,3 +1093,32 @@ def test_a_changed_date_time_is_written_as_the_instant_typed_in_the_display_zone
     assert initial == {"f": "2026-12-01T15:30:00"}
     result = parse_form(form, {"f": "2026-12-01T16:30"}, initial, zone=TASHKENT)
     assert result.data == {"f": datetime(2026, 12, 1, 11, 30, tzinfo=UTC)}
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+@pytest.mark.parametrize("zone, moment, shown, typed, expected", [
+    (TASHKENT, datetime.max.replace(tzinfo=UTC), "9999-12-31T23:59:59.999", "9999-12-31T12:00",
+     datetime(9999, 12, 31, 12, 0, tzinfo=UTC)),
+    (NEW_YORK, datetime.min.replace(tzinfo=UTC), "0001-01-01T00:00:00", "0001-01-01T05:00",
+     datetime(1, 1, 1, 5, 0, tzinfo=UTC)),
+])
+def test_a_date_time_the_zone_cannot_hold_is_edited_in_utc(zone, moment, shown, typed, expected):
+    form = [editable(info("f", FieldType.DATETIME)), editable(info("g", FieldType.DATETIME))]
+    row = {"f_col": moment, "g_col": datetime(2026, 12, 1, 10, 30, tzinfo=UTC)}
+    zones = field_zones(form, row, zone)
+    assert zones == {"f": UTC, "g": zone}
+    initial = initial_values(form, row, zone)
+    assert initial["f"] == shown
+    assert parse_form(form, initial, initial, zone, zones).data == {}
+    edited = parse_form(form, {**initial, "f": typed}, initial, zone, zones)
+    assert edited.ok and edited.data == {"f": expected}
+    moved = parse_form(form, {**initial, "g": "2026-12-01T12:00"}, initial, zone, zones)
+    assert moved.data == {"g": datetime(2026, 12, 1, 12, 0, tzinfo=zone).astimezone(UTC)}
+
+
+def test_field_zones_follow_the_defaults_of_a_new_object():
+    late = dataclasses.replace(info("f", FieldType.DATETIME, has_default=True), default=datetime.max.replace(tzinfo=UTC))
+    form = [editable(late, is_new=True), editable(info("g", FieldType.STR), is_new=True)]
+    assert field_zones(form, {}, TASHKENT) == {"f": UTC, "g": TASHKENT}

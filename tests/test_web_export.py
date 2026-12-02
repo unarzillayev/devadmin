@@ -458,3 +458,24 @@ async def test_the_page_and_stylesheet_have_no_inline_styles_or_scripts(logged_i
 async def test_a_logged_in_export_through_the_login_form(client, superuser, books):
     await login(client, "root@b.uz", "pw")
     assert len(rows_of(await client.get(EXPORT))) == 6
+
+
+class ExtremeBookAdmin(ModelAdmin):
+    list_display = ["title", "latest", "earliest"]
+
+    def latest(self, obj):
+        return datetime.max.replace(tzinfo=UTC)
+
+    def earliest(self, obj):
+        return datetime.min.replace(tzinfo=UTC)
+
+
+@pytest.mark.parametrize("zone, latest, earliest", [
+    ("Asia/Tashkent", "9999-12-31T23:59:59.999999+00:00", "0001-01-01T04:37:11+04:37:11"),
+    ("America/New_York", "9999-12-31T18:59:59.999999-05:00", "0001-01-01T00:00:00+00:00"),
+])
+async def test_a_date_time_the_zone_cannot_hold_is_exported_in_utc(make_logged_in, books, caplog, zone, latest, earliest):
+    client = make_logged_in(overrides={"models.Book": ExtremeBookAdmin}, timezone=zone)
+    rows = rows_of(await client.get(EXPORT + "?o=1"))
+    assert rows[1] == ["Anna Karenina", latest, earliest]
+    assert "failed" not in caplog.text

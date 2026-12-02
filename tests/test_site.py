@@ -1,6 +1,8 @@
 import pytest
 
+import dataclasses
 import importlib
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -1150,11 +1152,23 @@ def test_a_shared_class_names_the_model_in_a_label_error(db, make_site):
     ]
 
 
-def test_groups_order_models_by_their_plural_label(db, make_site):
-    site = make_site(overrides=_book_admin(label_plural="Volumes"))
+def test_groups_order_models_by_their_label(db, make_site):
+    site = make_site(overrides=_book_admin(label="Volume", label_plural="Bookshelf"))
     models = dict(site.groups(None))["Models"]
-    assert [admin.label_plural for admin in models] == [
-        "Accounts", "Authors", "Publishers", "Reviews", "Tags", "Volumes",
+    assert [admin.label for admin in models] == ["Account", "Author", "Publisher", "Review", "Tag", "Volume"]
+
+
+def _stub_admin(name: str) -> SimpleNamespace:
+    label = model_label(name)
+    return SimpleNamespace(label=label, label_plural=plural_label(label), group="Shop", options=ModelAdmin())
+
+
+def test_groups_keep_a_model_before_the_models_named_after_it(config):
+    site = Site(config)
+    names = ["OrderItem", "Order", "OrderLine", "Address", "Category"]
+    site._admins = {name: _stub_admin(name) for name in names}
+    assert [admin.label for admin in dict(site.groups(None))["Shop"]] == [
+        "Address", "Category", "Order", "Order item", "Order line",
     ]
 
 
@@ -1173,6 +1187,9 @@ def test_the_time_zone_is_read_when_the_registry_is_built(db, make_site):
     ("", "AdminConfig.timezone: unknown time zone ''"),
     ("/etc/localtime", "AdminConfig.timezone: unknown time zone '/etc/localtime'"),
     ("../zoneinfo/UTC", "AdminConfig.timezone: unknown time zone '../zoneinfo/UTC'"),
+    ("asia/tashkent", "AdminConfig.timezone: unknown time zone 'asia/tashkent'"),
+    ("utc", "AdminConfig.timezone: unknown time zone 'utc'"),
+    ("Asia/Tashkent ", "AdminConfig.timezone: unknown time zone 'Asia/Tashkent '"),
     (None, "AdminConfig.timezone: must be a string, a time zone name such as 'Asia/Tashkent'"),
     (5, "AdminConfig.timezone: must be a string, a time zone name such as 'Asia/Tashkent'"),
 ])
@@ -1223,3 +1240,22 @@ def test_a_method_named_export_stays_a_column_and_an_action(db, make_site):
     book = make_site(overrides={"models.Book": ColumnAdmin}).get("models.Book")
     assert [c.kind for c in book.list_columns] == ["field", "method"]
     assert list(book.actions) == ["export"] and book.export is True
+
+
+def test_the_fields_of_0_1_0_keep_their_positions():
+    names = [field.name for field in dataclasses.fields(AdminConfig)]
+    assert names[:22] == [
+        "adapter", "user_model", "login_field", "password_field", "verify_password", "secret_key",
+        "access_flag", "title", "allowed_ips", "client_ip", "login_rate_limiter", "admin_modules",
+        "read_only_models", "exclude_models", "groups", "sensitive_patterns", "session_seconds",
+        "secure_cookies", "exact_count_threshold", "max_cascade_rows", "startup", "shutdown",
+    ]
+    assert set(names[22:]) == {"max_export_rows", "timezone"}
+
+
+def test_a_missing_time_zone_database_is_named(db, make_site, monkeypatch):
+    monkeypatch.setattr("devadmin.core.site.available_timezones", lambda: set())
+    assert _errors(make_site, timezone="Asia/Tashkent") == [
+        "AdminConfig.timezone: no time zone database found; install the tzdata package"
+    ]
+    assert make_site(timezone="UTC").zone_name == "UTC"

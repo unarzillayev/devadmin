@@ -194,8 +194,11 @@ names (the login field must be a string field and the access flag a boolean fiel
 `timezone` changes how date-times are shown and typed, not how they are stored:
 
 - The value of a date-time field is shown in that zone on list pages, in forms and in history, and so
-  is the time of every history entry. A page that shows such times says once which zone they are in;
-  a form names the zone next to each date-time field.
+  is the time of every history entry. A page that shows such values says once which zone they are
+  in ("Date-times are in Asia/Tashkent."); a form names the zone next to each date-time field.
+- A date-time too close to the ends of the calendar (year 1 or 9999) to be expressed in the zone is
+  shown in UTC instead, marked `UTC` on the list page and with its `+00:00` offset in history and
+  exports; in a form, that field is labelled `UTC` and what is typed into it is read in UTC.
 - A date-time typed into a form is read as a time in that zone and saved as the same instant. A local
   time that occurs twice, when the clocks go back, is read as the first of the two, so the second can
   be kept by an untouched form but not typed in. A local time the clocks skip is refused with an error
@@ -204,8 +207,10 @@ names (the login field must be a string field and the access flag a boolean fiel
   them, so entries written before a change of `timezone` are shown in the new zone too.
 - Date fields and time fields without a date are not converted; time fields stay in UTC. A stored
   date-time without a time zone is shown as it is.
-- The name is looked up with Python's `zoneinfo`, which uses the system's time zone database. Where
-  the system has none (Windows, some containers), install the `tzdata` package. `"UTC"` needs no
+- The name must match a name of the time zone database exactly, capitals included (`"Asia/Tashkent"`,
+  not `"asia/tashkent"`). Python's `zoneinfo` reads the system's database; where the system has none
+  (Windows, some containers) the panel stops with `AdminConfig.timezone: no time zone database found;
+  install the tzdata package`, and installing the `tzdata` package fixes it. `"UTC"` needs no
   database.
 
 ## Customising a model
@@ -338,7 +343,7 @@ among its string fields `name`, `title`, `full_name`, `email`, `username`, `code
 `number`, and by `Class #pk` when it has none of them. History stores the name a row had when the
 change was made, so older entries keep the old name.
 
-The home page lists every model once, grouped and sorted by plural name, with links to add and to open
+The home page lists every model once, grouped and sorted by singular name, with links to add and to open
 it, next to the ten most recent actions. The other pages carry the same groups in a sidebar with a filter box; `/` moves the
 cursor into it.
 
@@ -452,8 +457,9 @@ rows the list shows across all of its pages. The address is
   gives `(error)` and is logged.
 - The values are the list's values as plain text, without the list's cut at 80 characters: `true` or
   `false` for booleans, an empty cell for an empty value, the label for an enum, the target row's name
-  for a foreign key, ISO 8601 with the offset for a date-time (converted to `timezone`; a stored
-  date-time without a time zone is written as it is), and the stored digits for a decimal.
+  for a foreign key, ISO 8601 with the offset for a date-time (converted to `timezone`, or to UTC when
+  the value cannot be expressed in that zone; a stored date-time without a time zone is written as it
+  is), and the stored digits for a decimal.
 - A cell whose text starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so
   that a spreadsheet does not run it as a formula. A cell that holds a number (an integer, decimal or
   float value written as plain digits, such as `-5.00`) is left as it is, so negative numbers stay

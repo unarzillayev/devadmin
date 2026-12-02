@@ -1089,7 +1089,7 @@ async def test_history_shows_times_in_the_display_zone(make_logged_in, book, ada
     assert entry["entry-date"] == "2026-12-02 03:30" and entry["datetime"] == "2026-12-02T03:30:00+05:00"
     assert _rows(entry)["Published on"] == ["-", "2026-12-01"]
     assert _rows(entry)["Seen at (removed)"] == ["-", "2026-12-01T15:30:00+05:00"]
-    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+    assert '<p class="zone-note">Date-times are in Asia/Tashkent.</p>' in page.text
 
 
 async def test_recent_actions_show_times_in_the_display_zone(make_logged_in, book, adapter):
@@ -1098,10 +1098,10 @@ async def test_recent_actions_show_times_in_the_display_zone(make_logged_in, boo
     page = await client.get(RECENT)
     (entry,) = entries_of(page)
     assert entry["entry-date"] == "2026-12-02 03:30" and entry["datetime"] == "2026-12-02T03:30:00+05:00"
-    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+    assert '<p class="zone-note">Date-times are in Asia/Tashkent.</p>' in page.text
     home = await client.get("/dev-admin/")
     assert '<time datetime="2026-12-02T03:30:00+05:00">2026-12-02 03:30</time>' in home.text
-    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in home.text
+    assert '<p class="zone-note">Date-times are in Asia/Tashkent.</p>' in home.text
 
 
 async def test_pages_without_times_name_no_zone(make_logged_in, book):
@@ -1115,4 +1115,4 @@ async def test_the_default_zone_is_named_utc(logged_in, book):
     await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
     page = await logged_in.get(f"{BOOK}/{book.id}/history")
     assert entries_of(page)[0]["datetime"].endswith("+00:00")
-    assert '<p class="zone-note">Times are in UTC.</p>' in page.text
+    assert '<p class="zone-note">Date-times are in UTC.</p>' in page.text

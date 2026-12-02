@@ -18,7 +18,6 @@ class AdminConfig:
     secret_key: str
     access_flag: str = "is_superuser"
     title: str = "devadmin"
-    timezone: str = "UTC"
     allowed_ips: list[str] = field(default_factory=list)
     client_ip: "Callable[[Request], str] | None" = None
     login_rate_limiter: "Callable[[Request, str], Awaitable[bool]] | None" = None
@@ -31,6 +30,7 @@ class AdminConfig:
     secure_cookies: bool = True
     exact_count_threshold: int = 100_000
     max_cascade_rows: int = 1000
-    max_export_rows: int = 100_000
     startup: Callable[[], Awaitable[None]] | None = None
     shutdown: Callable[[], Awaitable[None]] | None = None
+    max_export_rows: int = 100_000
+    timezone: str = "UTC"

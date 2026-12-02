@@ -70,7 +70,7 @@ def nav_groups(groups: list[tuple[str, list[BoundAdmin]]]) -> list[tuple[str, li
     if len(groups) < NAV_FLATTEN_FROM or singles * 2 <= len(groups):
         return groups
     merged = [admin for _, admins in groups for admin in admins]
-    return [("", sorted(merged, key=lambda admin: admin.label_plural.lower()))]
+    return [("", sorted(merged, key=lambda admin: admin.label.lower()))]
 
 
 class LoginRequired(Exception):

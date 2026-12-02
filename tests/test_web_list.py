@@ -15,6 +15,7 @@ import devadmin.history
 from devadmin import ConfigError, ModelAdmin, SimpleFilter, create_admin
 from devadmin.adapters.base import Filter
 from devadmin.auth import SESSION_COOKIE, Session, SessionSigner, new_session, password_fingerprint
+from devadmin.core.site import model_label, plural_label
 from devadmin.web.deps import nav_groups, url
 from tests.app.admin import BookAdmin
 from tests.app.kinds import Gadget
@@ -1076,7 +1077,7 @@ async def test_a_model_without_search_fields_has_no_search_box(make_logged_in, b
 
 
 def _nav(*labels: str) -> list[SimpleNamespace]:
-    return [SimpleNamespace(label_plural=label) for label in labels]
+    return [SimpleNamespace(label=label, label_plural=label) for label in labels]
 
 
 def _labels(groups) -> list[tuple[str, list[str]]]:
@@ -1093,7 +1094,7 @@ def test_nav_groups_keeps_groups_when_at_most_half_hold_one_model():
     assert nav_groups(groups) is groups
 
 
-def test_nav_groups_merges_mostly_single_model_groups_sorted_by_plural_label_ignoring_case():
+def test_nav_groups_merges_mostly_single_model_groups_sorted_by_label_ignoring_case():
     groups = [("A", _nav("gamma")), ("B", _nav("Delta")), ("C", _nav("beta", "Epsilon")), ("D", _nav("Alpha"))]
     assert _labels(nav_groups(groups)) == [("", ["Alpha", "beta", "Delta", "Epsilon", "gamma"])]
 
@@ -1241,6 +1242,14 @@ async def test_a_list_with_date_times_names_the_display_zone(make_kinds_logged_i
     await Gadget.create(code="g", happened_at=datetime(2026, 12, 1, 22, 5, tzinfo=UTC))
     page = await client.get("/dev-admin/m/kinds.Gadget/")
     assert "<td>2026-12-02 03:05</td>" in page.text
-    assert '<p class="zone-note">Times are in Asia/Tashkent.</p>' in page.text
+    assert '<p class="zone-note">Date-times are in Asia/Tashkent.</p>' in page.text
     plain = await client.get("/dev-admin/m/models.Book/")
     assert "zone-note" not in plain.text
+
+
+def test_merged_groups_keep_a_model_before_the_models_named_after_it():
+    def admin(name):
+        return SimpleNamespace(label=model_label(name), label_plural=plural_label(model_label(name)))
+
+    groups = [("A", [admin("OrderItem")]), ("B", [admin("Order")]), ("C", [admin("Address")]), ("D", [admin("OrderLine")])]
+    assert [item.label for item in nav_groups(groups)[0][1]] == ["Address", "Order", "Order item", "Order line"]
