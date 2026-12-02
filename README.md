@@ -27,19 +27,14 @@ The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortois
 - FastAPI, Jinja2, itsdangerous and python-multipart are installed with the package.
 - Tortoise ORM 0.25.x comes with the `tortoise` extra. Install the package with that extra.
 
-The package is not published on PyPI. Install it from GitHub at a release tag, or from a local
-checkout:
-
 ```bash
-pip install "devadmin[tortoise] @ git+https://github.com/unarzillayev/devadmin@v0.1.0"
-pip install -e "/path/to/devadmin[tortoise]"
+pip install "devadmin[tortoise]"
 ```
 
-With Poetry, in `pyproject.toml`:
+With Poetry:
 
-```toml
-[tool.poetry.dependencies]
-devadmin = { git = "https://github.com/unarzillayev/devadmin", tag = "v0.1.0", extras = ["tortoise"] }
+```bash
+poetry add "devadmin[tortoise]"
 ```
 
 ## Quick start

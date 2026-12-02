@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: devadmin
+          POSTGRES_PASSWORD: devadmin
+          POSTGRES_DB: devadmin_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U devadmin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pipx install poetry
+      - run: poetry install
+      - name: SQLite
+        run: .venv/bin/python -m pytest -q
+      - name: PostgreSQL
+        env:
+          DEVADMIN_TEST_DB_URL: postgres://devadmin:devadmin@localhost:5432/devadmin_test
+        run: .venv/bin/python -m pytest -q
