@@ -80,6 +80,7 @@
       return;
     }
     var term = box.value.trim().toLowerCase();
+    var total = 0;
     document.querySelectorAll(".sidebar .group").forEach(function (group) {
       var visible = 0;
       group.querySelectorAll("li").forEach(function (item) {
@@ -90,6 +91,39 @@
         }
       });
       group.hidden = visible === 0;
+      total += visible;
     });
+    var empty = document.querySelector(".sidebar .nav-empty");
+    if (empty) {
+      empty.hidden = total !== 0;
+    }
   });
+
+  document.addEventListener("keydown", function (event) {
+    var target = event.target;
+    var typing = target && target.matches && target.matches("input, textarea, select, [contenteditable]");
+    var box = document.querySelector(".model-filter");
+    if (!box) {
+      return;
+    }
+    if (event.key === "/" && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      box.focus();
+      box.select();
+    } else if (event.key === "Enter" && target === box) {
+      var first = document.querySelector(".sidebar li:not([hidden]) a");
+      if (first) {
+        first.click();
+      }
+    }
+  });
+
+  function showCurrent() {
+    var current = document.querySelector('.sidebar a[aria-current="page"]');
+    if (current && current.scrollIntoView) {
+      current.scrollIntoView({ block: "nearest" });
+    }
+  }
+  document.addEventListener("DOMContentLoaded", showCurrent);
+  document.addEventListener("htmx:load", showCurrent);
 })();

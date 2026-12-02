@@ -414,8 +414,8 @@ async def test_a_row_nulled_through_two_fields_records_both(make_kinds_logged_in
     link_change = next(c for c in changes if c.model_key == "kinds.Link")
     assert link_change.op == "update" and link_change.object_pk == str(link.id)
     assert link_change.changes == {
-        "target": {"old": {"pk": node.id, "repr": "Node #%d" % node.id}, "new": None},
-        "reset": {"old": {"pk": node.id, "repr": "Node #%d" % node.id}, "new": None},
+        "target": {"old": {"pk": node.id, "repr": "hub"}, "new": None},
+        "reset": {"old": {"pk": node.id, "repr": "hub"}, "new": None},
     }
 
 
@@ -1395,8 +1395,8 @@ async def test_a_deleted_blocking_row_lends_its_display_text_to_other_snapshots(
     [entry] = await adapter.history.recent(0, 10)
     assert sorted(c.object_pk for c in entry.changes) == sorted(str(node.id) for node in (parent, first, second))
     second_change = next(c for c in entry.changes if c.object_pk == str(second.id))
-    assert second_change.snapshot["hold"] == {"pk": first.id, "repr": f"Node #{first.id}"}
-    assert second_change.snapshot["guard"] == {"pk": parent.id, "repr": f"Node #{parent.id}"}
+    assert second_change.snapshot["hold"] == {"pk": first.id, "repr": "first"}
+    assert second_change.snapshot["guard"] == {"pk": parent.id, "repr": "parent"}
 
 
 async def test_the_default_delete_flash_is_unchanged(logged_in, author_with_books_and_reviews):

@@ -729,9 +729,13 @@ async def test_object_history_pages_by_50(logged_in, book, adapter):
     entries = entries_of(first)
     assert len(entries) == 50 and entries[0]["entry-summary"] == "edit 055" and entries[-1]["entry-summary"] == "edit 006"
     assert f'href="{BOOK}/{book.id}/history?p=2"' in first.text and 'rel="prev"' not in first.text
+    assert f'<a href="{BOOK}/{book.id}/history?p=2" rel="next">Older</a>' in first.text
+    assert '<span class="disabled">Newer</span>' in first.text
     second = await logged_in.get(f"{BOOK}/{book.id}/history?p=2")
     assert [entry["entry-summary"] for entry in entries_of(second)] == [f"edit {n:03d}" for n in range(5, 0, -1)]
     assert f'href="{BOOK}/{book.id}/history"' in second.text and 'rel="next"' not in second.text
+    assert f'<a href="{BOOK}/{book.id}/history" rel="prev">Newer</a>' in second.text
+    assert '<span class="disabled">Older</span>' in second.text
     beyond = await logged_in.get(f"{BOOK}/{book.id}/history?p=9")
     assert beyond.status_code == 200 and entries_of(beyond) == []
 

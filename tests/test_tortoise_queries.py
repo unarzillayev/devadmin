@@ -326,13 +326,13 @@ async def test_related_choices_orders_by_key_and_matches_key(db, adapter, many_a
 
 
 async def test_related_choices_searches_unique_strings_and_returns_the_stored_value(kinds_db, adapter):
-    first = await Gadget.create(code="ab1")
-    second = await Gadget.create(code="AB2")
+    await Gadget.create(code="ab1")
+    await Gadget.create(code="AB2")
     await Gadget.create(code="zz")
     await Gadget.create(code="x%b")
     choices = await adapter.related_choices(Sticker, "gadget", "ab", limit=20)
     assert sorted(c.pk for c in choices) == ["AB2", "ab1"]
-    assert {c.label for c in choices} == {f"Gadget #{first.id}", f"Gadget #{second.id}"}
+    assert {c.label for c in choices} == {"ab1", "AB2"}
     assert await adapter.related_choices(Sticker, "gadget", "%", limit=20) == []
     assert len(await adapter.related_choices(Sticker, "gadget", "ab", limit=1)) == 1
 
@@ -370,7 +370,8 @@ async def test_fk_reprs_skips_missing_targets(db, adapter, books):
 async def test_fk_reprs_uses_the_to_field(kinds_db, adapter):
     gadget = await Gadget.create(code="c1")
     sticker = await Sticker.create(gadget=gadget)
-    assert await adapter.fk_reprs(sticker) == {"gadget": f"Gadget #{gadget.id}"}
+    assert await adapter.fk_reprs(sticker) == {"gadget": "c1"}
+    assert await adapter.fk_reprs(Sticker(gadget_id="c2")) == {}
 
 
 async def test_count_queries_counts_and_restores(db, count_queries):
@@ -446,12 +447,12 @@ async def test_fk_reprs_one_query_for_two_fks_to_the_same_model(kinds_db, adapte
     with count_queries() as counter:
         reprs = await adapter.fk_reprs(pairing)
     assert counter.count == 1
-    assert reprs == {"left": f"Gadget #{first.id}", "right": f"Gadget #{second.id}"}
+    assert reprs == {"left": "a", "right": "b"}
     same = await Pairing.create(left=first, right=first)
     with count_queries() as counter:
         reprs = await adapter.fk_reprs(same)
     assert counter.count == 1
-    assert reprs == {"left": f"Gadget #{first.id}", "right": f"Gadget #{first.id}"}
+    assert reprs == {"left": "a", "right": "a"}
 
 
 async def test_count_queries_restores_when_the_block_raises(db, count_queries):
@@ -508,8 +509,8 @@ async def test_fk_with_custom_source_field(kinds_db, adapter):
     created = await adapter.create(Gadget, {"code": "d", "owner": spare_owner.code})
     assert created.owner_id == "K3"
     assert (await Gadget.get(code="d")).owner_id == "K3"
-    assert await adapter.fk_reprs(first) == {"owner": "CharKey #K1"}
-    assert await adapter.fk_reprs(second) == {"owner": "CharKey #K2"}
+    assert await adapter.fk_reprs(first) == {"owner": "K1"}
+    assert await adapter.fk_reprs(second) == {"owner": "K2"}
 
 
 @pytest.mark.postgres

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ description }}{% endblock %}
-{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> <span>{{ description }}</span>{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ description }}</span>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>{{ description }}</h1>

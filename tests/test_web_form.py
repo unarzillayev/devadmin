@@ -488,7 +488,7 @@ async def test_foreign_key_to_a_special_character_key(make_kinds_logged_in, adap
     entry = (await _history(adapter, "kinds.Gadget", gadget.id))[0]
     assert set(entry.changes[0].changes) <= {"owner", "updated_at"} and "owner" in entry.changes[0].changes
     choices = (await client.get("/dev-admin/m/kinds.Gadget/autocomplete?field=owner&q=")).json()["results"]
-    assert {"id": SPECIAL_KEY, "text": f"CharKey #{SPECIAL_KEY}"} in choices
+    assert {"id": SPECIAL_KEY, "text": SPECIAL_KEY} in choices
 
 
 async def test_keys_named_like_the_literal_routes_are_reachable(make_kinds_logged_in):
@@ -496,7 +496,7 @@ async def test_keys_named_like_the_literal_routes_are_reachable(make_kinds_logge
     await CharKey.create(code="add")
     page = await client.get(f"{CHARKEY}/add/")
     assert page.status_code == 200 and "Change char key" in page.text
-    assert '<p class="object-repr">CharKey #add</p>' in page.text
+    assert '<p class="object-repr">add</p>' in page.text
     assert "Add char key" in (await client.get(f"{CHARKEY}/add")).text
     assert (await post_form(client, f"{CHARKEY}/autocomplete", {})).status_code == 405
     assert (await post_form(client, f"{CHARKEY}/autocomplete/", {})).status_code == 404
@@ -965,7 +965,7 @@ async def test_a_raw_path_with_an_encoded_dot_key_is_routed_to_that_object(make_
     assert created.status_code == 303 and _location(created) == f"{CHARKEY}/{encoded}/"
     assert f'href="{CHARKEY}/{encoded}/"' in (await client.get(f"{CHARKEY}/")).text
     page = await client.get(f"{CHARKEY}/{encoded}/")
-    assert page.status_code == 200 and f'<p class="object-repr">CharKey #{code}</p>' in page.text
+    assert page.status_code == 200 and f'<p class="object-repr">{code}</p>' in page.text
     assert f'href="{CHARKEY}/{encoded}/history"' in page.text and f'action="{CHARKEY}/{encoded}/"' in page.text
     untouched = await post_form(client, f"{CHARKEY}/{encoded}/", {"_continue": "1"})
     assert _location(untouched) == f"{CHARKEY}/{encoded}/"
@@ -1076,7 +1076,7 @@ async def test_keys_with_a_slash_behind_a_root_path(make_kinds_logged_in, root_p
     client = make_kinds_logged_in()
     await CharKey.create(code="a/b")
     status, body = await _raw_get(client, path, raw_path, root_path)
-    assert status == 200 and '<p class="object-repr">CharKey #a/b</p>' in body
+    assert status == 200 and '<p class="object-repr">a/b</p>' in body
 
 
 async def test_inconsistent_raw_path_fails_closed(make_kinds_logged_in):

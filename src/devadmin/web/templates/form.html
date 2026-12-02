@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set heading = ("Add " if is_new else ("View " if view_only else "Change ")) ~ admin.label|lower %}
 {% block title %}{{ heading if is_new else object_repr }}{% endblock %}
-{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> <span>{{ "Add" if is_new else object_repr }}</span>{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ "Add" if is_new else object_repr }}</span>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>{{ heading }}{% if admin.read_only %} <span class="badge">(read-only)</span>{% endif %}</h1>

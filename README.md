@@ -27,11 +27,11 @@ The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortois
 - FastAPI, Jinja2, itsdangerous and python-multipart are installed with the package.
 - Tortoise ORM 0.25.x comes with the `tortoise` extra. Install the package with that extra.
 
-The package is not published on PyPI. Install it from its git repository or from a local checkout.
-`<your git URL>` and `<tag>` below are placeholders for your repository's URL and the release tag.
+The package is not published on PyPI. Install it from GitHub at a release tag, or from a local
+checkout:
 
 ```bash
-pip install "devadmin[tortoise] @ git+<your git URL>@<tag>"
+pip install "devadmin[tortoise] @ git+https://github.com/unarzillayev/devadmin@v0.1.0"
 pip install -e "/path/to/devadmin[tortoise]"
 ```
 
@@ -39,7 +39,7 @@ With Poetry, in `pyproject.toml`:
 
 ```toml
 [tool.poetry.dependencies]
-devadmin = { git = "<your git URL>", tag = "<tag>", extras = ["tortoise"] }
+devadmin = { git = "https://github.com/unarzillayev/devadmin", tag = "v0.1.0", extras = ["tortoise"] }
 ```
 
 ## Quick start
@@ -175,7 +175,7 @@ passes the values in.
 | `admin_modules` | `list[str]` | `[]` | Modules that hold your `ModelAdmin` classes. |
 | `read_only_models` | `list[str]` | `[]` | Model keys that can be viewed but not added to, changed or deleted from. |
 | `exclude_models` | `list[str]` | `[]` | Model keys left out of the panel. |
-| `groups` | `dict[str, list[str]] \| None` | `None` | Sidebar groups, group name to model keys. By default a model's group is named after the Python module that defines it. |
+| `groups` | `dict[str, list[str]] \| None` | `None` | Groups of the home page and the sidebar, group name to model keys. Configured groups come first, in the order written; a model in no group goes into a group named after the Python module that defines it, and those follow alphabetically. |
 | `sensitive_patterns` | `tuple[str, ...]` | `("password", "secret", "token", "hash")` | A field whose name contains one of these (case-insensitive) is sensitive. |
 | `session_seconds` | `int` | `28800` | Session lifetime in seconds (8 hours). |
 | `secure_cookies` | `bool` | `True` | Marks the panel's cookies `Secure`. |
@@ -306,6 +306,15 @@ read-only in the form.
 The search of a model also serves the autocomplete box of every foreign key that points at it. A
 model with no class is therefore found in those boxes only by its key and its unique string fields;
 give the target model `search_fields` (for example `["name"]`) to find its rows by name.
+
+A row is named by its model's `__str__`. A model without one is named by the first non-empty value
+among its string fields `name`, `title`, `full_name`, `email`, `username`, `code`, `slug`, `label` and
+`number`, and by `Class #pk` when it has none of them. History stores the name a row had when the
+change was made, so older entries keep the old name.
+
+The home page lists every model once, grouped, with links to add and to open it, next to the ten most
+recent actions. The other pages carry the same groups in a sidebar with a filter box; `/` moves the
+cursor into it.
 
 ### Validation
 

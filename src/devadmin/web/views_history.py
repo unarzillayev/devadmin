@@ -22,6 +22,7 @@ router = APIRouter()
 PER_PAGE = 50
 SHOWN_LIMIT = 200
 CHANGE_LINES = 20
+HOME_CHANGE_LINES = 3
 _PAST = {"create": "created", "update": "changed", "delete": "deleted"}
 
 
@@ -231,16 +232,26 @@ def _line(request: Request, change: ChangeRecord, visible: _Visible) -> ChangeLi
     return ChangeLine(op, admin.label, text, url(request, "m", change.model_key, change.object_pk, "history"))
 
 
+def _recent_views(request: Request, entries: list[HistoryEntry], line_limit: int) -> list[Any]:
+    visible = _Visible(request)
+    views = []
+    for entry in entries:
+        lines = [_line(request, change, visible) for change in entry.changes[:line_limit]]
+        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0)))
+    return views
+
+
+async def recent_entries(request: Request, limit: int) -> list[Any]:
+    found = await ctx_of(request).adapter.history.recent(0, limit)
+    return _recent_views(request, found, HOME_CHANGE_LINES)
+
+
 @router.get("/history")
 async def recent_page(request: Request) -> Response:
     ctx = ctx_of(request)
     page = page_number(request)
     found = await ctx.adapter.history.recent((page - 1) * PER_PAGE, PER_PAGE + 1)
-    visible = _Visible(request)
-    views = []
-    for entry in found[:PER_PAGE]:
-        lines = [_line(request, change, visible) for change in entry.changes[:CHANGE_LINES]]
-        views.append(_entry(entry, [], lines, max(len(entry.changes) - CHANGE_LINES, 0)))
+    views = _recent_views(request, found[:PER_PAGE], CHANGE_LINES)
     return render(
         request,
         "recent.html",

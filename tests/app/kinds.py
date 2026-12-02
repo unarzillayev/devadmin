@@ -1,4 +1,4 @@
-from enum import IntEnum
+from enum import Enum, IntEnum
 
 from tortoise import fields
 from tortoise.models import Model
@@ -171,3 +171,23 @@ class Crate(Model):
     loose = fields.ManyToManyField(
         "kinds.CharKey", related_name="loose_crates", through="crate_loose", db_constraint=False
     )
+
+
+class Shade(str, Enum):
+    red = "red"
+
+
+class Headline(Model):
+    id = fields.IntField(primary_key=True)
+    name = fields.CharField(max_length=20, null=True)
+    title = fields.CharField(max_length=20, default="")
+    code = fields.CharEnumField(Shade, null=True)
+    label = fields.CharField(max_length=20, default="")
+
+
+class Signed(Model):
+    id = fields.IntField(primary_key=True)
+    name = fields.CharField(max_length=20, default="")
+
+    def __str__(self) -> str:
+        return f"signed {self.id}"

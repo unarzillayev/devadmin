@@ -11,7 +11,7 @@
 {{ row.label }}{% if row.removed %} <span class="removed">(removed)</span>{% endif %}
 {%- endmacro %}
 {% block title %}History · {{ object_text }}{% endblock %}
-{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> {% if object_link %}<a href="{{ object_link }}">{{ object_text }}</a>{% else %}<span>{{ object_text }}</span>{% endif %} <span aria-hidden="true">›</span> <span>History</span>{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>{{ admin.group }}</span> <span class="crumb-sep" aria-hidden="true"></span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span class="crumb-sep" aria-hidden="true"></span> {% if object_link %}<a href="{{ object_link }}">{{ object_text }}</a>{% else %}<span>{{ object_text }}</span>{% endif %} <span class="crumb-sep" aria-hidden="true"></span> <span>History</span>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>History of {{ admin.label|lower }} {{ object_text }}</h1>

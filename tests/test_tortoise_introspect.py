@@ -5,7 +5,21 @@ from decimal import Decimal
 import pytest
 
 from devadmin.adapters.base import FieldType, Relation
-from tests.app.kinds import BigKey, CharKey, Document, Gadget, Level, Preset, Profile, SmallKey, Sticker
+from tests.app.kinds import (
+    BigKey,
+    CharKey,
+    Document,
+    Gadget,
+    Headline,
+    Level,
+    Node,
+    Preset,
+    Profile,
+    Shade,
+    Signed,
+    SmallKey,
+    Sticker,
+)
 from tests.app.models import Account, Author, Book, Publisher, Review, Status, Tag
 
 
@@ -45,9 +59,9 @@ async def test_list_models_describes_every_model_sorted_by_key(kinds_db, adapter
     infos = adapter.list_models()
     assert [m.key for m in infos] == [
         "kinds.Badge", "kinds.BigKey", "kinds.Chain", "kinds.CharKey", "kinds.Crate", "kinds.Document", "kinds.Gadget", "kinds.Graft",
-        "kinds.Link", "kinds.Mirror", "kinds.Node", "kinds.Pairing",
-        "kinds.Pointer", "kinds.Preset", "kinds.Profile", "kinds.Shelf", "kinds.Slot", "kinds.SmallKey", "kinds.Sticker",
-        "kinds.Wide",
+        "kinds.Headline", "kinds.Link", "kinds.Mirror", "kinds.Node", "kinds.Pairing",
+        "kinds.Pointer", "kinds.Preset", "kinds.Profile", "kinds.Shelf", "kinds.Signed", "kinds.Slot", "kinds.SmallKey",
+        "kinds.Sticker", "kinds.Wide",
         "models.Account", "models.Author", "models.Book", "models.DevadminAction", "models.DevadminChange",
         "models.Publisher", "models.Review", "models.Tag",
     ]
@@ -239,6 +253,46 @@ async def test_pk_and_repr(db, adapter):
     assert adapter.pk_of(author) == author.id
     assert adapter.repr_of(author) == "Tolstoy"
     assert adapter.repr_of(review) == f"Review #{review.id}"
+
+
+async def test_repr_prefers_name_over_title(kinds_db, adapter):
+    row = await Headline.create(name="Named", title="Titled", code=Shade.red, label="Labelled")
+    assert adapter.repr_of(row) == "Named"
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "])
+async def test_repr_skips_a_blank_naming_field(kinds_db, adapter, blank):
+    row = await Headline.create(name=blank, title="Titled", label="Labelled")
+    assert adapter.repr_of(row) == "Titled"
+
+
+async def test_repr_ignores_an_enum_code_field(kinds_db, adapter):
+    row = await Headline.create(name=" ", title="", code=Shade.red, label="Labelled")
+    assert adapter.repr_of(row) == "Labelled"
+
+
+async def test_repr_falls_back_to_class_and_key_when_every_naming_field_is_blank(kinds_db, adapter):
+    row = await Headline.create(name="", title=" ", code=Shade.red, label="\t")
+    assert adapter.repr_of(row) == f"Headline #{row.id}"
+
+
+async def test_repr_without_naming_fields_is_class_and_key(kinds_db, adapter):
+    gadget = await Gadget.create(code="g1")
+    profile = await Profile.create(gadget=gadget, note="a note")
+    review = await Review.create(body="ok", rating=5)
+    assert adapter.repr_of(profile) == f"Profile #{gadget.id}"
+    assert adapter.repr_of(review) == f"Review #{review.id}"
+
+
+async def test_repr_of_a_model_with_str_ignores_naming_fields(kinds_db, adapter):
+    row = await Signed.create(name="Named")
+    assert adapter.repr_of(row) == f"signed {row.id}"
+
+
+async def test_repr_uses_plain_character_fields_of_the_test_models(kinds_db, adapter):
+    assert adapter.repr_of(await Gadget.create(code="g2")) == "g2"
+    assert adapter.repr_of(await Document.create(title="Doc")) == "Doc"
+    assert adapter.repr_of(await Node.create(name="root")) == "root"
 
 
 async def test_db_fixture_registers_only_the_test_app(db, adapter):

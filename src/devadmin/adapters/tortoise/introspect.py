@@ -5,7 +5,7 @@ from typing import Any
 
 from tortoise import Tortoise, fields
 from tortoise.fields.base import Field
-from tortoise.fields.data import CharEnumFieldInstance, IntEnumFieldInstance
+from tortoise.fields.data import CharEnumFieldInstance, CharField, IntEnumFieldInstance
 from tortoise.fields.relational import ForeignKeyFieldInstance, ManyToManyFieldInstance
 from tortoise.models import Model
 
@@ -179,7 +179,21 @@ def to_dict(obj: Model) -> dict[str, Any]:
     return {column: getattr(obj, name) for name, column in obj._meta.fields_db_projection.items()}
 
 
+_NAMING_FIELDS = ("name", "title", "full_name", "email", "username", "code", "slug", "label", "number")
+
+
+def _naming_value(obj: Model) -> str | None:
+    fields = type(obj)._meta.fields_map
+    for name in _NAMING_FIELDS:
+        field = fields.get(name)
+        if isinstance(field, CharField) and not isinstance(field, CharEnumFieldInstance):
+            value = getattr(obj, name, None)
+            if isinstance(value, str) and value.strip():
+                return value
+    return None
+
+
 def repr_of(obj: Model) -> str:
     if type(obj).__str__ is Model.__str__:
-        return f"{type(obj).__name__} #{obj.pk}"
+        return _naming_value(obj) or f"{type(obj).__name__} #{obj.pk}"
     return str(obj)

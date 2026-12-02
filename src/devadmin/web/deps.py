@@ -30,6 +30,7 @@ REPR_LIMIT = 100
 
 
 SEARCH_HINT_FIELDS = 3
+NAV_FLATTEN_FROM = 4
 
 
 def short_repr(text: str) -> str:
@@ -62,6 +63,14 @@ class Ctx:
         if self.sidebar is None:
             self.sidebar = self.site.groups(request)
         return self.sidebar
+
+
+def nav_groups(groups: list[tuple[str, list[BoundAdmin]]]) -> list[tuple[str, list[BoundAdmin]]]:
+    singles = sum(1 for _, admins in groups if len(admins) == 1)
+    if len(groups) < NAV_FLATTEN_FROM or singles * 2 <= len(groups):
+        return groups
+    merged = [admin for _, admins in groups for admin in admins]
+    return [("", sorted(merged, key=lambda admin: admin.label_plural.lower()))]
 
 
 class LoginRequired(Exception):
@@ -245,7 +254,8 @@ def _page(request: Request, template: str, status_code: int, ctx: Ctx | None, co
         "signed_in": signed_in,
         "actor_repr": panel.config.adapter.repr_of(actor) if signed_in else "",
         "csrf": ctx.session.csrf if signed_in else "",
-        "groups": ctx.groups(request) if signed_in else [],
+        "groups": nav_groups(ctx.groups(request)) if signed_in else [],
+        "current_key": context.get("key", ""),
         "flash": _read_flash(request) if signed_in else "",
         **context,
     }

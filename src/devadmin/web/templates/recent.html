@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "_history.html" as history %}
 {% block title %}Recent actions{% endblock %}
-{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>Recent actions</span>{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span class="crumb-sep" aria-hidden="true"></span> <span>Recent actions</span>{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>Recent actions</h1>
@@ -12,7 +12,7 @@
   {% if entry.lines %}
   <ul class="change-lines">
     {% for line in entry.lines %}
-    <li class="change-line"><span class="op">{{ line.op }}</span> <span class="model">{{ line.model }}</span> {% if line.link %}<a href="{{ line.link }}">{{ line.text }}</a>{% else %}<span class="object-key">{{ line.text }}</span>{% endif %}</li>
+    <li class="change-line op-{{ line.op }}"><span class="op">{{ line.op }}</span> <span class="model">{{ line.model }}</span> {% if line.link %}<a href="{{ line.link }}">{{ line.text }}</a>{% else %}<span class="object-key">{{ line.text }}</span>{% endif %}</li>
     {% endfor %}
     {% if entry.more %}<li class="change-more">and {{ entry.more }} more</li>{% endif %}
   </ul>

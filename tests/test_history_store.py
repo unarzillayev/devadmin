@@ -770,12 +770,12 @@ async def test_old_texts_of_two_keys_to_one_target_cost_one_query(kinds_db, hist
     assert entries[0].summary == "resolved"
     assert entries[0].changes[0].changes == {
         "left": {
-            "old": {"pk": str(first.id), "repr": f"Gadget #{first.id}"},
-            "new": {"pk": str(third.id), "repr": f"Gadget #{third.id}"},
+            "old": {"pk": str(first.id), "repr": "G1"},
+            "new": {"pk": str(third.id), "repr": "G3"},
         },
         "right": {
-            "old": {"pk": "G2", "repr": f"Gadget #{second.id}"},
-            "new": {"pk": "G4", "repr": f"Gadget #{fourth.id}"},
+            "old": {"pk": "G2", "repr": "G2"},
+            "new": {"pk": "G4", "repr": "G4"},
         },
     }
 

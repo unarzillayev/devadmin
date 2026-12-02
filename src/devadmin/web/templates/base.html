@@ -17,28 +17,36 @@
 <header class="topbar">
   <a class="brand" href="{{ url() }}">{{ config.title }}</a>
   <div class="account">
-    <span class="actor">{{ actor_repr }}</span>
+    <span class="actor" title="Signed in as {{ actor_repr }}">{{ actor_repr }}</span>
     <form class="logout" method="post" action="{{ url('logout') }}" data-csrf-token="{{ csrf }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <button type="submit" class="link-button">Log out</button>
     </form>
   </div>
 </header>
-<div class="layout">
+{% set no_nav = hide_nav is defined and hide_nav %}
+<div class="layout{% if no_nav %} no-sidebar{% endif %}">
+{% if not no_nav %}
   <nav class="sidebar" aria-label="Models">
-    <input type="search" class="model-filter" placeholder="Filter models" aria-label="Filter models" autocomplete="off">
+    <div class="sidebar-head">
+      <input type="search" class="model-filter" placeholder="Find a model" aria-label="Find a model" autocomplete="off">
+    </div>
+    <div class="sidebar-body">
     {% for group, admins in groups %}
     <section class="group">
-      <h2>{{ group }}</h2>
+      {% if group %}<h2>{{ group }}</h2>{% endif %}
       <ul>
         {% for item in admins %}
-        <li><a href="{{ url('m', item.info.key, '') }}">{{ item.label_plural }}</a>{% if item.read_only %} <span class="tag" title="read-only">ro</span>{% endif %}</li>
+        <li><a href="{{ url('m', item.info.key, '') }}"{% if item.info.key == current_key %} aria-current="page"{% endif %}><span class="nav-label">{{ item.label_plural }}</span>{% if item.read_only %} <span class="tag" title="read-only">ro</span>{% endif %}</a></li>
         {% endfor %}
       </ul>
     </section>
     {% endfor %}
-    <a class="recent" href="{{ url('history') }}">Recent actions</a>
+    <p class="nav-empty" hidden>No model matches.</p>
+    </div>
+    <a class="recent" href="{{ url('history') }}"{% if request.url.path.endswith('/history') and not current_key %} aria-current="page"{% endif %}>Recent actions</a>
   </nav>
+{% endif %}
   <main class="content">
     <nav class="breadcrumbs" aria-label="Breadcrumbs">{% block breadcrumbs %}<a href="{{ url() }}">Home</a>{% endblock %}</nav>
     <div class="messages">{% block messages %}{% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}{% endblock %}</div>

@@ -196,9 +196,10 @@ class Site:
         for admin in self._admins.values():
             if admin.options.has_view_permission(request):
                 grouped.setdefault(admin.group, []).append(admin)
-        return [
-            (name, sorted(admins, key=lambda admin: admin.info.name)) for name, admins in sorted(grouped.items())
-        ]
+        configured = list(self.config.groups or {})
+        position = {name: index for index, name in enumerate(configured)}
+        ordered = sorted(grouped.items(), key=lambda item: (position.get(item[0], len(position)), item[0]))
+        return [(name, sorted(admins, key=lambda admin: admin.info.name)) for name, admins in ordered]
 
     def _collect_overrides(
         self, registered: Mapping[str, ModelInfo], admin_modules: list[str], errors: list[str]

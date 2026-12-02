@@ -9,9 +9,12 @@ from starlette.responses import Response
 from devadmin.adapters.base import FieldInfo, FieldType
 from devadmin.core.binding import ActionSpec, BoundAdmin
 from devadmin.core.listing import BadRequest, ListParams, parse_list_params, run_list
-from devadmin.web.deps import ctx_of, get_admin, render, search_hint, url
+from devadmin.web.deps import ctx_of, get_admin, nav_groups, render, search_hint, url
+from devadmin.web.views_history import recent_entries
 
 router = APIRouter()
+
+HOME_RECENT = 10
 
 PAGE_WINDOW = 2
 
@@ -193,7 +196,13 @@ def _single_values(request: Request) -> dict[str, str]:
 
 @router.get("/")
 async def index(request: Request) -> Response:
-    return render(request, "index.html", index_groups=ctx_of(request).groups(request))
+    groups = nav_groups(ctx_of(request).groups(request))
+    modules = [
+        (title, [(admin, not admin.read_only and admin.options.has_add_permission(request)) for admin in admins])
+        for title, admins in groups
+    ]
+    recent = await recent_entries(request, HOME_RECENT)
+    return render(request, "index.html", index_groups=modules, recent=recent, hide_nav=True)
 
 
 @router.get("/m/{key}/")
@@ -222,6 +231,7 @@ async def list_response(
         key=key,
         search=params.search,
         search_hint=search_hint(admin),
+        narrowed=bool(params.search or params.filters),
         links=links,
         filters=_filters(admin, params, links, request),
         headers=_headers(admin, params, links),

@@ -1,6 +1,7 @@
 import hashlib
 import re
 import time
+from types import SimpleNamespace
 from decimal import Decimal
 from html import unescape
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -13,7 +14,7 @@ import devadmin.history
 from devadmin import ConfigError, ModelAdmin, SimpleFilter, create_admin
 from devadmin.adapters.base import Filter
 from devadmin.auth import SESSION_COOKIE, Session, SessionSigner, new_session, password_fingerprint
-from devadmin.web.deps import url
+from devadmin.web.deps import nav_groups, url
 from tests.app.admin import BookAdmin
 from tests.app.models import Account, Author, Book, Status
 from tests.conftest import csrf_of, login, post_form
@@ -98,6 +99,17 @@ def _sort_link(html: str, label: str) -> str:
     match = re.search(r'<th[^>]*>\s*<a href="([^"]*)"[^>]*>\s*' + re.escape(label), html)
     assert match is not None, f"no sort link for {label}"
     return unescape(match[1])
+
+
+def _sorted_columns(html: str) -> list[tuple[str, str | None, str | None]]:
+    found = []
+    for attrs, body in re.findall(r"<th([^>]*)>(.*?)</th>", html, re.S):
+        sort = re.search(r'aria-sort="([^"]*)"', attrs)
+        arrow = re.search(r'<span class="arrow ([^"]*)" aria-hidden="true"></span>', body)
+        if sort or arrow:
+            label = re.sub(r"<[^>]+>", "", body).strip()
+            found.append((label, sort[1] if sort else None, arrow[1] if arrow else None))
+    return found
 
 
 async def test_anonymous_post_is_refused_not_redirected(client, superuser):
@@ -493,7 +505,9 @@ async def test_list_rows_link_to_the_change_page(logged_in, books):
 
 async def test_boolean_cells_have_a_text_alternative(logged_in, books):
     page = await logged_in.get("/dev-admin/m/models.Book/")
-    assert "Yes</span>" in page.text and "No</span>" in page.text
+    assert '<span class="bool yes"><span class="visually-hidden">Yes</span></span>' in page.text
+    assert '<span class="bool no"><span class="visually-hidden">No</span></span>' in page.text
+    assert "✓" not in page.text and "✗" not in page.text
 
 
 async def test_markup_in_a_cell_is_escaped(logged_in, author):
@@ -585,16 +599,18 @@ async def test_sort_links_preserve_search_and_filters_and_reset_the_page(make_lo
 async def test_sort_link_flips_the_current_column(logged_in, books):
     page = await logged_in.get("/dev-admin/m/models.Book/?o=2")
     assert _query(_sort_link(page.text, "Title")) == {"o": ["-2"]}
-    assert "▲" in page.text
+    assert _sorted_columns(page.text) == [("Title", "ascending", "asc")]
     flipped = await logged_in.get("/dev-admin/m/models.Book/?o=-2")
-    assert _query(_sort_link(flipped.text, "Title")) == {"o": ["2"]} and "▼" in flipped.text
+    assert _query(_sort_link(flipped.text, "Title")) == {"o": ["2"]}
+    assert _sorted_columns(flipped.text) == [("Title", "descending", "desc")]
     titles = re.findall(r">(War and Peace|The Idiot|Hadji Murat|Crime and Punishment|Anna Karenina)<", flipped.text)
     assert titles == sorted(titles, reverse=True)
 
 
 async def test_default_ordering_is_shown_on_its_column(logged_in, books):
     page = await logged_in.get("/dev-admin/m/models.Book/")
-    assert _query(_sort_link(page.text, "Id")) == {"o": ["1"]} and "▼" in page.text
+    assert _query(_sort_link(page.text, "Id")) == {"o": ["1"]}
+    assert _sorted_columns(page.text) == [("Id", "descending", "desc")]
 
 
 async def test_unsortable_column_has_no_sort_link(logged_in, books):
@@ -1055,3 +1071,124 @@ async def test_a_model_without_search_fields_has_no_search_box(make_logged_in, b
     client = make_logged_in(overrides={"models.Book": _UnsearchedBookAdmin})
     page = await client.get("/dev-admin/m/models.Book/")
     assert 'type="search" name="q"' not in page.text and "Search by" not in page.text
+
+
+def _nav(*labels: str) -> list[SimpleNamespace]:
+    return [SimpleNamespace(label_plural=label) for label in labels]
+
+
+def _labels(groups) -> list[tuple[str, list[str]]]:
+    return [(name, [admin.label_plural for admin in admins]) for name, admins in groups]
+
+
+def test_nav_groups_keeps_fewer_than_four_groups():
+    groups = [("A", _nav("beta")), ("B", _nav("Alpha")), ("C", _nav("gamma"))]
+    assert nav_groups(groups) is groups
+
+
+def test_nav_groups_keeps_groups_when_at_most_half_hold_one_model():
+    groups = [("A", _nav("beta")), ("B", _nav("Alpha")), ("C", _nav("x", "y")), ("D", _nav("z", "w"))]
+    assert nav_groups(groups) is groups
+
+
+def test_nav_groups_merges_mostly_single_model_groups_sorted_by_plural_label_ignoring_case():
+    groups = [("A", _nav("gamma")), ("B", _nav("Delta")), ("C", _nav("beta", "Epsilon")), ("D", _nav("Alpha"))]
+    assert _labels(nav_groups(groups)) == [("", ["Alpha", "beta", "Delta", "Epsilon", "gamma"])]
+
+
+def _sidebar(html: str) -> str:
+    return re.search(r'<nav class="sidebar".*?</nav>', html, re.S)[0]
+
+
+def _sidebar_links(html: str) -> list[str]:
+    return [unescape(label) for label in re.findall(r'<span class="nav-label">([^<]*)</span>', _sidebar(html))]
+
+
+async def test_a_mostly_single_model_sidebar_is_one_list_without_headings(make_logged_in):
+    plain = await make_logged_in().get("/dev-admin/m/models.Book/")
+    assert "<h2>Models</h2>" in _sidebar(plain.text)
+    client = make_logged_in(groups={"Shop": ["models.Book"], "People": ["models.Author"], "Labels": ["models.Tag"]})
+    page = await client.get("/dev-admin/m/models.Book/")
+    assert page.status_code == 200 and "<h2" not in _sidebar(page.text)
+    assert _sidebar_links(page.text) == ["Accounts", "Authors", "Books", "Publishers", "Reviews", "Tags"]
+
+
+async def test_the_home_page_lists_the_models_once_without_a_sidebar(make_logged_in):
+    home = await make_logged_in(read_only_models=["models.Review"]).get("/dev-admin/")
+    assert home.status_code == 200 and '<nav class="sidebar"' not in home.text
+    assert home.text.count('href="/dev-admin/m/models.Author/"') == 2
+    assert 'class="row-action add" href="/dev-admin/m/models.Author/add"' in home.text
+    assert 'class="row-action view" href="/dev-admin/m/models.Review/"' in home.text
+    assert "/dev-admin/m/models.Review/add" not in home.text
+
+
+async def test_the_home_page_shows_recent_actions(logged_in, book):
+    path = f"/dev-admin/m/models.Book/{book.id}/"
+    empty = await logged_in.get("/dev-admin/")
+    assert "Nothing has been changed through the panel yet." in empty.text
+    form = {"title": "Renamed", "isbn": book.isbn, "price": "9.50", "status": "draft", "author": str(book.author_id)}
+    saved = await post_form(logged_in, path, form)
+    assert saved.status_code == 303
+    home = await logged_in.get("/dev-admin/")
+    assert f'<a href="{path}history">Renamed</a>' in home.text and 'class="recent-line op-update"' in home.text
+
+
+def _current_links(html: str) -> list[str]:
+    return re.findall(r'<a href="([^"]*)"[^>]*aria-current="page"', _sidebar(html))
+
+
+async def test_the_sidebar_marks_the_model_being_viewed(logged_in, book):
+    paths = [
+        "/dev-admin/m/models.Book/",
+        "/dev-admin/m/models.Book/add",
+        f"/dev-admin/m/models.Book/{book.id}/",
+        f"/dev-admin/m/models.Book/{book.id}/delete",
+        f"/dev-admin/m/models.Book/{book.id}/history",
+    ]
+    for path in paths:
+        page = await logged_in.get(path)
+        assert page.status_code == 200, path
+        assert _current_links(page.text) == ["/dev-admin/m/models.Book/"], path
+    author_page = await logged_in.get("/dev-admin/m/models.Author/")
+    assert _current_links(author_page.text) == ["/dev-admin/m/models.Author/"]
+
+
+def _empty_text(html: str) -> str:
+    return re.search(r'<td class="empty"[^>]*>([^<]*)</td>', html)[1]
+
+
+async def test_an_empty_table_says_so(logged_in):
+    page = await logged_in.get("/dev-admin/m/models.Book/")
+    assert _empty_text(page.text) == "This table is empty."
+
+
+@pytest.mark.parametrize("query", ["q=nothing-like-this", "status=published", "q=old&status=published"])
+async def test_a_search_or_filter_without_rows_says_nothing_matches(logged_in, book, query):
+    page = await logged_in.get(f"/dev-admin/m/models.Book/?{query}")
+    assert page.status_code == 200 and _empty_text(page.text) == "No rows match."
+
+
+async def test_a_table_with_rows_has_no_empty_state(logged_in, books):
+    page = await logged_in.get("/dev-admin/m/models.Book/")
+    assert '<td class="empty"' not in page.text
+
+
+async def test_pagination_links_read_previous_and_next(make_logged_in, author_with_30_books):
+    class PagedBookAdmin(BookAdmin):
+        list_per_page = 10
+
+    client = make_logged_in(overrides={"models.Book": PagedBookAdmin})
+
+    async def nav(page_number: int) -> str:
+        page = await client.get(f"/dev-admin/m/models.Book/?p={page_number}")
+        return re.search(r'<nav class="pagination".*?</nav>', page.text, re.S)[0]
+
+    first, middle, last = await nav(1), await nav(2), await nav(3)
+    assert '<span class="disabled">Previous</span>' in first and re.search(r'rel="next">Next</a>', first)
+    assert re.search(r'rel="prev">Previous</a>', middle) and re.search(r'rel="next">Next</a>', middle)
+    assert re.search(r'rel="prev">Previous</a>', last) and '<span class="disabled">Next</span>' in last
+
+
+async def test_a_sorted_empty_table_is_still_called_empty(logged_in):
+    page = await logged_in.get("/dev-admin/m/models.Book/?o=1")
+    assert page.status_code == 200 and _empty_text(page.text) == "This table is empty."

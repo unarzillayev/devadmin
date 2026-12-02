@@ -544,10 +544,28 @@ def test_groups_from_config(db, make_site):
     site = make_site(groups={"Catalogue": ["models.Book", "models.Author"], "Access": ["models.Account"]})
     groups = [(name, [admin.info.name for admin in admins]) for name, admins in site.groups(None)]
     assert groups == [
-        ("Access", ["Account"]),
         ("Catalogue", ["Author", "Book"]),
+        ("Access", ["Account"]),
         ("Models", ["Publisher", "Review", "Tag"]),
     ]
+
+
+async def test_configured_groups_keep_the_config_order_before_the_other_groups(kinds_db, make_config):
+    site = Site(
+        make_config(
+            groups={
+                "Zoo": ["models.Tag", "models.Author"],
+                "Access": ["models.Account"],
+                "Middle": ["kinds.Slot", "kinds.Gadget"],
+            }
+        )
+    )
+    site.build()
+    groups = [(name, [admin.info.name for admin in admins]) for name, admins in site.groups(None)]
+    assert [name for name, _ in groups] == ["Zoo", "Access", "Middle", "Kinds", "Models"]
+    assert groups[0] == ("Zoo", ["Author", "Tag"])
+    assert groups[2] == ("Middle", ["Gadget", "Slot"])
+    assert groups[4] == ("Models", ["Book", "Publisher", "Review"])
 
 
 def test_groups_with_unknown_or_repeated_keys_are_rejected(db, make_site):

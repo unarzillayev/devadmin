@@ -2,20 +2,48 @@
 {% block title %}Home{% endblock %}
 {% block breadcrumbs %}<span>Home</span>{% endblock %}
 {% block content %}
-<h1>Site administration</h1>
-<div class="index-groups">
-  {% for group, admins in index_groups %}
-  <section class="card">
-    <h2>{{ group }}</h2>
-    <ul class="model-list">
-      {% for item in admins %}
-      <li><a href="{{ url('m', item.info.key, '') }}">{{ item.label_plural }}</a>{% if item.read_only %} <span class="badge">(read-only)</span>{% endif %}</li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% else %}
-  <p class="muted">There are no models you can view.</p>
-  {% endfor %}
+<div class="page-head">
+  <h1>Site administration</h1>
 </div>
-<p><a href="{{ url('history') }}">Recent actions</a></p>
+<div class="dashboard">
+  <div class="index-groups">
+    {% for group, admins in index_groups %}
+    <section class="module">
+      <h2>{{ group or "Models" }}</h2>
+      <ul class="model-list">
+        {% for item, can_add in admins %}
+        <li>
+          <a class="model-name" href="{{ url('m', item.info.key, '') }}">{{ item.label_plural }}</a>
+          {% if can_add %}<a class="row-action add" href="{{ url('m', item.info.key, 'add') }}">Add</a>{% endif %}
+          {% if item.read_only %}<a class="row-action view" href="{{ url('m', item.info.key, '') }}">View</a>{% else %}<a class="row-action change" href="{{ url('m', item.info.key, '') }}">Change</a>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% else %}
+    <p class="muted">There are no models you can view.</p>
+    {% endfor %}
+  </div>
+  <aside class="module recent-module" aria-label="Recent actions">
+    <h2>Recent actions</h2>
+    {% if recent %}
+    <ol class="recent-list">
+      {% for entry in recent %}
+      <li class="recent-item kind-{{ entry.kind }}">
+        {% for line in entry.lines %}
+        <p class="recent-line op-{{ line.op }}">{% if line.link %}<a href="{{ line.link }}">{{ line.text }}</a>{% else %}<span class="object-key">{{ line.text }}</span>{% endif %} <span class="model">{{ line.model }}</span></p>
+        {% else %}
+        <p class="recent-line op-{{ entry.kind }}"><span>{{ entry.summary or entry.kind }}</span></p>
+        {% endfor %}
+        {% if entry.more %}<p class="recent-more">and {{ entry.more }} more</p>{% endif %}
+        <p class="recent-meta"><time datetime="{{ entry.iso }}">{{ entry.date }}</time> <span>{{ entry.actor }}</span></p>
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <p class="module-empty">Nothing has been changed through the panel yet.</p>
+    {% endif %}
+    <a class="module-foot" href="{{ url('history') }}">All actions</a>
+  </aside>
+</div>
 {% endblock %}
