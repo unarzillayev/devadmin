@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import hashlib
+import hmac
 import inspect
 import logging
 import re
@@ -24,17 +25,19 @@ from devadmin.auth import (
     ip_allowed,
     load_actor,
     new_session,
+    password_fingerprint,
 )
 from tests.app.models import Account
 
 KEY = "k-0123456789abcdef"
 OTHER_KEY = "other-0123456789abcdef"
+PWD = "b" * 32
 time_now = time.time()
 
 
 def test_session_roundtrip_and_tamper():
     signer = SessionSigner(KEY, max_age=28800)
-    token = signer.dumps(new_session(7))
+    token = signer.dumps(new_session(7, PWD))
     assert signer.loads(token).user_pk == "7"
     assert signer.loads(_tampered(token, -2)) is None
     assert SessionSigner(OTHER_KEY, 28800).loads(token) is None
@@ -48,20 +51,20 @@ def _tampered(token: str, index: int) -> str:
 
 def test_session_payload_tamper_is_rejected():
     signer = SessionSigner(KEY, max_age=28800)
-    token = signer.dumps(new_session(7))
+    token = signer.dumps(new_session(7, PWD))
     assert signer.loads(_tampered(token, 0)) is None
 
 
 def test_session_expires(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: time_now)
     signer = SessionSigner(KEY, max_age=28800)
-    token = signer.dumps(new_session(7))
+    token = signer.dumps(new_session(7, PWD))
     monkeypatch.setattr(time, "time", lambda: time_now + 28801)
     assert signer.loads(token) is None
 
 
 def test_csrf_accepts_form_or_header():
-    session = new_session(1)
+    session = new_session(1, PWD)
     assert check_csrf(session, session.csrf, None) and check_csrf(session, None, session.csrf)
     assert not check_csrf(session, "x", None) and not check_csrf(session, None, None)
 
@@ -79,7 +82,7 @@ async def test_no_password_hash_never_calls_verify(db, make_config, google_only_
 
 
 async def test_revoked_flag_ends_the_session(db, config, superuser):
-    session = new_session(superuser.id)
+    session = _session_for(config, superuser)
     assert await load_actor(config, session) is not None
     superuser.is_superuser = False
     await superuser.save()
@@ -100,16 +103,16 @@ def test_cookie_name():
 
 def test_new_session_shape(monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1_700_000_000.9)
-    session = new_session(42)
+    session = new_session(42, PWD)
     assert session.user_pk == "42"
     assert session.issued_at == 1_700_000_000
     assert len(session.csrf) == 64 and int(session.csrf, 16) >= 0
-    assert new_session(42).csrf != session.csrf
+    assert new_session(42, PWD).csrf != session.csrf
 
 
 def test_session_roundtrip_keeps_every_field():
     signer = SessionSigner(KEY, max_age=28800)
-    session = new_session("abc")
+    session = new_session("abc", PWD)
     assert signer.loads(signer.dumps(session)) == session
 
 
@@ -129,14 +132,14 @@ def test_loads_garbage_is_none(value):
 def test_loads_rejects_another_salt():
     token = URLSafeTimedSerializer(
         KEY, salt="devadmin.other", signer_kwargs={"digest_method": hashlib.sha256}
-    ).dumps({"user_pk": "1", "issued_at": int(time.time()), "csrf": "a" * 64})
+    ).dumps({"user_pk": "1", "issued_at": int(time.time()), "csrf": "a" * 64, "pwd": PWD})
     assert SessionSigner(KEY, max_age=28800).loads(token) is None
 
 
 def test_loads_rejects_default_sha1_signature():
     signer = SessionSigner(KEY, max_age=28800)
     sha1_token = URLSafeTimedSerializer(KEY, salt="devadmin.session").dumps(
-        {"user_pk": "1", "issued_at": int(time.time()), "csrf": "a" * 64}
+        {"user_pk": "1", "issued_at": int(time.time()), "csrf": "a" * 64, "pwd": PWD}
     )
     assert signer.loads(sha1_token) is None
 
@@ -149,25 +152,32 @@ def _signed(payload) -> str:
 
 def test_loads_accepts_a_well_formed_foreign_token():
     now = int(time.time())
-    token = _signed({"user_pk": "1", "issued_at": now, "csrf": "a" * 64})
-    assert SessionSigner(KEY, max_age=28800).loads(token) == Session(user_pk="1", issued_at=now, csrf="a" * 64)
+    token = _signed({"user_pk": "1", "issued_at": now, "csrf": "a" * 64, "pwd": PWD})
+    assert SessionSigner(KEY, max_age=28800).loads(token) == Session(user_pk="1", issued_at=now, csrf="a" * 64, pwd=PWD)
 
 
 @pytest.mark.parametrize("payload", [
     "1",
     ["1", 0, "a" * 64],
     {"user_pk": "1", "issued_at": 0},
-    {"user_pk": "1", "issued_at": "NOW-AS-TEXT", "csrf": "a" * 64},
-    {"user_pk": 1, "issued_at": "NOW", "csrf": "a" * 64},
-    {"user_pk": "", "issued_at": "NOW", "csrf": "a" * 64},
-    {"user_pk": None, "issued_at": "NOW", "csrf": "a" * 64},
-    {"user_pk": "1", "issued_at": True, "csrf": "a" * 64},
-    {"user_pk": "1", "issued_at": 1.5, "csrf": "a" * 64},
-    {"user_pk": "1", "issued_at": "NOW", "csrf": ""},
-    {"user_pk": "1", "issued_at": "NOW", "csrf": "short"},
-    {"user_pk": "1", "issued_at": "NOW", "csrf": "Z" * 64},
-    {"user_pk": "1", "issued_at": "NOW", "csrf": 7},
-    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "extra": 1},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": ""},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": "b" * 31},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": "b" * 64},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": "B" * 32},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": None},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": 7},
+    {"user_pk": "1", "issued_at": "NOW-AS-TEXT", "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": 1, "issued_at": "NOW", "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": "", "issued_at": "NOW", "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": None, "issued_at": "NOW", "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": "1", "issued_at": True, "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": "1", "issued_at": 1.5, "csrf": "a" * 64, "pwd": PWD},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "", "pwd": PWD},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "short", "pwd": PWD},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "Z" * 64, "pwd": PWD},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": 7, "pwd": PWD},
+    {"user_pk": "1", "issued_at": "NOW", "csrf": "a" * 64, "pwd": PWD, "extra": 1},
 ])
 def test_loads_rejects_wrong_shape(payload):
     if isinstance(payload, dict) and payload.get("issued_at") == "NOW":
@@ -180,41 +190,41 @@ def test_loads_rejects_wrong_shape(payload):
 def test_loads_rejects_session_issued_in_the_future():
     signer = SessionSigner(KEY, max_age=28800)
     now = int(time.time())
-    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now + 3600, csrf="a" * 64))) is None
-    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now + 30, csrf="a" * 64))) is not None
+    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now + 3600, csrf="a" * 64, pwd=PWD))) is None
+    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now + 30, csrf="a" * 64, pwd=PWD))) is not None
 
 
 def test_loads_rejects_old_session_signed_again():
     signer = SessionSigner(KEY, max_age=28800)
     now = int(time.time())
-    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now - 28801, csrf="a" * 64))) is None
-    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now - 28000, csrf="a" * 64))) is not None
+    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now - 28801, csrf="a" * 64, pwd=PWD))) is None
+    assert signer.loads(signer.dumps(Session(user_pk="1", issued_at=now - 28000, csrf="a" * 64, pwd=PWD))) is not None
 
 
 def test_loads_rejects_token_signed_in_the_future(monkeypatch):
     signer = SessionSigner(KEY, max_age=28800)
     monkeypatch.setattr(time, "time", lambda: time_now + 3600)
-    token = signer.dumps(new_session(1))
+    token = signer.dumps(new_session(1, PWD))
     monkeypatch.setattr(time, "time", lambda: time_now)
     assert signer.loads(token) is None
 
 
 @pytest.mark.parametrize("value", [123, b"bytes", ["list"], "", "é" * 64, "\ud800", "x" * 100_000])
 def test_csrf_rejects_odd_values(value):
-    session = new_session(1)
+    session = new_session(1, PWD)
     assert check_csrf(session, value, None) is False
     assert check_csrf(session, None, value) is False
 
 
 def test_csrf_one_bad_value_does_not_hide_a_good_one():
-    session = new_session(1)
+    session = new_session(1, PWD)
     assert check_csrf(session, "wrong", session.csrf)
     assert check_csrf(session, session.csrf, 5)
     assert not check_csrf(session, session.csrf.upper(), None)
 
 
 def test_csrf_session_without_token_never_matches():
-    assert not check_csrf(Session(user_pk="1", issued_at=0, csrf=""), "", "")
+    assert not check_csrf(Session(user_pk="1", issued_at=0, csrf="", pwd=PWD), "", "")
 
 
 async def test_authenticate_strips_the_login(db, config, superuser):
@@ -429,33 +439,82 @@ async def test_no_hash_skips_dummy_verification(db, make_config, superuser, goog
 
 
 async def test_load_actor_returns_the_user(db, config, superuser):
-    actor = await load_actor(config, new_session(superuser.id))
+    actor = await load_actor(config, _session_for(config, superuser))
     assert actor.id == superuser.id
 
 
 @pytest.mark.parametrize("user_pk", ["garbage", "", "1.5", "99999999999999999999", "١"])
 async def test_load_actor_garbage_key(db, config, superuser, user_pk):
-    assert await load_actor(config, Session(user_pk=user_pk, issued_at=int(time.time()), csrf="a" * 64)) is None
+    session = Session(user_pk=user_pk, issued_at=int(time.time()), csrf="a" * 64, pwd=PWD)
+    assert await load_actor(config, session) is None
 
 
 async def test_load_actor_deleted_user(db, config, superuser):
-    session = new_session(superuser.id)
+    session = _session_for(config, superuser)
     await superuser.delete()
     assert await load_actor(config, session) is None
 
 
 async def test_load_actor_deactivated_user(db, config, superuser):
-    session = new_session(superuser.id)
+    session = _session_for(config, superuser)
     superuser.is_active = False
     await superuser.save()
     assert await load_actor(config, session) is None
 
 
-async def test_load_actor_ignores_the_password(db, config, superuser):
-    session = new_session(superuser.id)
-    superuser.password_hash = None
+def _session_for(config, user) -> Session:
+    return new_session(user.id, password_fingerprint(config.secret_key, user.password_hash))
+
+
+@pytest.mark.parametrize("emptied", [None, ""])
+async def test_load_actor_refuses_a_user_without_a_password_hash(db, config, superuser, emptied):
+    session = _session_for(config, superuser)
+    superuser.password_hash = emptied
     await superuser.save()
-    assert (await load_actor(config, session)).id == superuser.id
+    assert await load_actor(config, session) is None
+
+
+async def test_a_session_issued_before_a_password_change_no_longer_authenticates(db, config, superuser):
+    before = _session_for(config, superuser)
+    assert (await load_actor(config, before)).id == superuser.id
+    await Account.filter(id=superuser.id).update(password_hash="hash:new")
+    assert await load_actor(config, before) is None
+    after = _session_for(config, await Account.get(id=superuser.id))
+    assert (await load_actor(config, after)).id == superuser.id
+
+
+@pytest.mark.parametrize("pwd", ["0" * 32, "", "b" * 31, "é" * 32, None])
+async def test_load_actor_refuses_a_wrong_or_missing_fingerprint(db, config, superuser, pwd):
+    session = Session(user_pk=str(superuser.id), issued_at=int(time.time()), csrf="a" * 64, pwd=pwd)
+    assert await load_actor(config, session) is None
+
+
+async def test_load_actor_refuses_a_fingerprint_made_with_another_key(db, config, superuser):
+    session = new_session(superuser.id, password_fingerprint(OTHER_KEY, superuser.password_hash))
+    assert await load_actor(config, session) is None
+
+
+async def test_a_google_only_superuser_cannot_hold_a_session(db, config, google_only_superuser):
+    assert password_fingerprint(config.secret_key, google_only_superuser.password_hash) is None
+    for pwd in (PWD, password_fingerprint(config.secret_key, "")):
+        session = Session(str(google_only_superuser.id), int(time.time()), "a" * 64, pwd)
+        assert await load_actor(config, session) is None
+
+
+def test_password_fingerprint_shape():
+    fingerprint = password_fingerprint(KEY, "hash:pw")
+    assert re.fullmatch(r"[0-9a-f]{32}", fingerprint)
+    assert password_fingerprint(KEY, "hash:pw") == fingerprint
+    assert password_fingerprint(KEY, b"hash:pw") == fingerprint
+    assert password_fingerprint(OTHER_KEY, "hash:pw") != fingerprint
+    assert password_fingerprint(KEY, "hash:other") != fingerprint
+    assert fingerprint != hmac.new(KEY.encode(), b"hash:pw", hashlib.sha256).hexdigest()[:32]
+    for empty in (None, "", b"", 0, ["hash:pw"]):
+        assert password_fingerprint(KEY, empty) is None
+
+
+def test_new_session_carries_the_fingerprint():
+    assert new_session(1, PWD).pwd == PWD
 
 
 @pytest.mark.parametrize("allowed, address, ok", [
@@ -488,7 +547,7 @@ def _signed_at(monkeypatch, moment: float, session: Session | None = None) -> st
     signer = SessionSigner(KEY, max_age=28800)
     with monkeypatch.context() as patch:
         patch.setattr(time, "time", lambda: moment)
-        return signer.dumps(session or new_session(1))
+        return signer.dumps(session or new_session(1, PWD))
 
 
 @pytest.mark.parametrize("ahead, ok", [(30, True), (60, True), (61, False)])
@@ -500,7 +559,7 @@ def test_loads_tolerates_small_clock_skew(monkeypatch, ahead, ok):
 
 @pytest.mark.parametrize("ahead, ok", [(30, True), (61, False)])
 def test_loads_skew_applies_to_the_session_issue_time(monkeypatch, ahead, ok):
-    issued = Session(user_pk="1", issued_at=int(time_now) + ahead, csrf="a" * 64)
+    issued = Session(user_pk="1", issued_at=int(time_now) + ahead, csrf="a" * 64, pwd=PWD)
     token = _signed_at(monkeypatch, time_now, issued)
     monkeypatch.setattr(time, "time", lambda: time_now)
     assert (SessionSigner(KEY, max_age=28800).loads(token) is not None) is ok
@@ -635,7 +694,7 @@ async def test_raising_verifier_is_logged_without_secrets(db, make_config, super
 
 
 def test_loads_rejects_old_signature_over_fresh_payload(monkeypatch):
-    late = Session(user_pk="1", issued_at=int(time_now) + 28800, csrf="a" * 64)
+    late = Session(user_pk="1", issued_at=int(time_now) + 28800, csrf="a" * 64, pwd=PWD)
     token = _signed_at(monkeypatch, time_now, late)
     monkeypatch.setattr(time, "time", lambda: time_now + 28801)
     assert SessionSigner(KEY, max_age=28800).loads(token) is None

@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from devadmin.core.binding import BoundAdmin
-from devadmin.core.listing import BadRequest, parse_page
+from devadmin.core.listing import BadRequest, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
 from devadmin.history.records import ChangeRecord, HistoryEntry
 from devadmin.history.render import DiffRow, printable_line, render_change
@@ -128,20 +128,22 @@ LOADED, GONE, UNLOADABLE = "loaded", "gone", "unloadable"
 
 
 async def _load(request: Request, admin: BoundAdmin, pk: Any) -> tuple[str, Any | None]:
+    query = scoped_query(admin, [pk], request)
     try:
-        obj = await ctx_of(request).adapter.get(admin.info.model, pk)
+        rows = await ctx_of(request).adapter.query(admin.info.model, query, 0, 1)
     except Exception as exc:
         logger.warning("could not load a %s row for its history page: %s", admin.info.key, type(exc).__name__)
         return UNLOADABLE, None
-    return (GONE, None) if obj is None else (LOADED, obj)
+    return (LOADED, rows[0]) if rows else (GONE, None)
+
+
+def _overrides(admin: BoundAdmin, name: str) -> bool:
+    options = admin.options
+    return getattr(type(options), name) is not getattr(ModelAdmin, name) or name in vars(options)
 
 
 def _object_dependent_view(admin: BoundAdmin) -> bool:
-    options = admin.options
-    return (
-        type(options).has_view_permission is not ModelAdmin.has_view_permission
-        or "has_view_permission" in vars(options)
-    )
+    return _overrides(admin, "has_view_permission") or _overrides(admin, "get_queryset_filters")
 
 
 def _may_see(request: Request, admin: BoundAdmin, obj: Any) -> bool:
@@ -175,7 +177,7 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     state, obj = await _load(request, admin, pk)
     if state == LOADED and not _may_see(request, admin, obj):
         raise HTTPException(404)
-    if state == UNLOADABLE and _object_dependent_view(admin):
+    if state != LOADED and _object_dependent_view(admin):
         raise HTTPException(404)
     object_pk = str(pk)
     found = await ctx.adapter.history.object_history(admin.info.key, object_pk, (page - 1) * PER_PAGE, PER_PAGE + 1)

@@ -11,7 +11,7 @@ from itsdangerous import BadData, URLSafeTimedSerializer
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
-from devadmin.auth import SESSION_COOKIE, authenticate, new_session
+from devadmin.auth import SESSION_COOKIE, authenticate, new_session, password_fingerprint
 from devadmin.history.records import ActionRecord
 from devadmin.web.deps import (
     client_address,
@@ -121,16 +121,19 @@ async def login(request: Request) -> Response:
         expected.encode(), submitted.encode("utf-8", "surrogatepass")
     ):
         return _login_page(request, 403, FORM_EXPIRED, login_value, next_value)
-    if config.login_rate_limiter is not None and await config.login_rate_limiter(request, login_value) is False:
+    typed_login = login_value.strip()
+    limiter = config.login_rate_limiter
+    if limiter is not None and await limiter(request, typed_login.casefold()) is False:
         return _login_page(request, 429, TOO_MANY_ATTEMPTS, login_value, next_value)
     user = await authenticate(config, login_value, password)
-    if user is None:
-        await _record(request, "login_failed", None, login_value)
+    pwd = None if user is None else password_fingerprint(config.secret_key, getattr(user, config.password_field))
+    if pwd is None:
+        await _record(request, "login_failed", None, typed_login)
         return _login_page(request, 401, WRONG_LOGIN, login_value, next_value)
     adapter = panel.adapter
     pk = adapter.pk_of(user)
     response = RedirectResponse(safe_next(request, next_value) or url(request), status_code=303)
-    set_cookie(response, request, SESSION_COOKIE, panel.signer.dumps(new_session(pk)), config.session_seconds)
+    set_cookie(response, request, SESSION_COOKIE, panel.signer.dumps(new_session(pk, pwd)), config.session_seconds)
     delete_cookie(response, request, LOGIN_CSRF_COOKIE)
     await _record(request, "login", str(pk), adapter.repr_of(user))
     return response

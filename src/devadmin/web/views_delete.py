@@ -19,7 +19,7 @@ from devadmin.adapters.base import (
     RelatedRows,
 )
 from devadmin.core.binding import ActionSpec, BoundAdmin
-from devadmin.core.listing import BadRequest, ListParams, build_query, parse_list_params
+from devadmin.core.listing import BadRequest, build_query, parse_list_params, scoped_rows
 from devadmin.core.options import ModelAdmin
 from devadmin.history.diff import build_change
 from devadmin.web.deps import (
@@ -308,9 +308,10 @@ class _Deletion:
         return _KnownReprs(self.models, rows)
 
     async def reload(self, objs: list[Any]) -> list[Any]:
-        key = self.admin.info.key
-        found = await self.models.fetch(key, [self.adapter.pk_of(obj) for obj in objs])
-        fresh = [found[pk] for pk in (self.adapter.pk_of(obj) for obj in objs) if pk in found]
+        pks = [self.adapter.pk_of(obj) for obj in objs]
+        rows = await scoped_rows(self.admin, self.adapter, pks, self.request)
+        found = {self.adapter.pk_of(row): row for row in rows}
+        fresh = [found[pk] for pk in pks if pk in found]
         if not fresh:
             raise HTTPException(404)
         return fresh
@@ -651,10 +652,7 @@ def _list_params(admin: BoundAdmin, value: Any, request: Request) -> dict[str, s
 
 
 async def _selected(ctx: Ctx, admin: BoundAdmin, pks: list[Any], request: Request) -> list[Any]:
-    standing = build_query(admin, ListParams(search="", page=1, ordering=[], filters={}), request)
-    filters = [*standing.filters, Filter(admin.pk.name, "in", pks)]
-    query = Query(filters=filters, search=[], ordering=[], joins=[])
-    rows = await ctx.adapter.query(admin.info.model, query, 0, len(pks))
+    rows = await scoped_rows(admin, ctx.adapter, pks, request)
     order = {pk: index for index, pk in enumerate(pks)}
     return sorted(rows, key=lambda row: order.get(ctx.adapter.pk_of(row), len(order)))
 

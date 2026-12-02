@@ -171,7 +171,7 @@ passes the values in.
 | `title` | `str` | `"devadmin"` | Shown in the page header and the browser tab. |
 | `allowed_ips` | `list[str]` | `[]` | Addresses or networks (`"10.0.0.0/8"`) allowed to reach the panel. Empty means no restriction. |
 | `client_ip` | `Callable[[Request], str] \| None` | `None` | Returns the real client address of a request. Without it the panel uses the address of the direct peer. |
-| `login_rate_limiter` | `Callable[[Request, str], Awaitable[bool]] \| None` | `None` | Called with the request and the typed login before each login attempt. Returning `False` refuses the attempt. |
+| `login_rate_limiter` | `Callable[[Request, str], Awaitable[bool]] \| None` | `None` | Called with the request and the typed login, stripped of surrounding whitespace and case-folded, before each login attempt. Returning `False` refuses the attempt. |
 | `admin_modules` | `list[str]` | `[]` | Modules that hold your `ModelAdmin` classes. |
 | `read_only_models` | `list[str]` | `[]` | Model keys that can be viewed but not added to, changed or deleted from. |
 | `exclude_models` | `list[str]` | `[]` | Model keys left out of the panel. |
@@ -287,7 +287,7 @@ returns a Starlette `Response`, the panel returns it; otherwise it redirects to 
 | `has_add_permission(request)` | `True` | `False` removes the add page. |
 | `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
 | `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
-| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page, to the autocomplete of foreign keys that point at this model, and to the rows an action or "Delete selected" receives. |
+| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page, to the autocomplete of foreign keys that point at this model, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
 | `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. |
 | `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
 
@@ -448,13 +448,14 @@ removes from the form still appear in history. Use `sensitive_patterns` to hide 
 - The history of a deleted object stays reachable at that address, with the line
   "This object no longer exists.".
 - If the row exists but cannot be loaded (for example, its stored enum value is no longer in the
-  enum), the page shows the stored history with the line "This object could not be loaded.". If the
-  model's admin class overrides `has_view_permission`, it answers 404 instead, because the per-object
-  rule cannot be evaluated.
+  enum), the page shows the stored history with the line "This object could not be loaded.".
+- If the model's admin class overrides `has_view_permission` or `get_queryset_filters`, the history
+  of a deleted row and of a row that cannot be loaded answers 404 instead, because the per-object
+  rule cannot be evaluated. A row outside `get_queryset_filters` also answers 404.
 - `<mount>/history` ("Recent actions") lists recent actions across all models and is open to every
   panel user. Action summaries written by host code and other users' display names are visible there
   to all of them. It decides by model-level view permission only, so the display text of a row hidden
-  by an object-level rule can appear there; its link then answers 404.
+  by an object-level rule or by `get_queryset_filters` can appear there; its link then answers 404.
 
 ### Recording history from your own code
 
@@ -517,8 +518,10 @@ object).
   and is not extended by activity. Your API's tokens never open the panel.
 - The user row and the access flag are checked again on every request, so revoking the flag ends access
   at once.
-- There is no server-side session revocation. Logging out only clears the cookie, and a password change
-  does not end existing sessions. A stolen cookie stays valid until it expires or the flag is revoked.
+- The session holds a short fingerprint of the user's stored password hash, checked on every request.
+  A password change ends every existing session; logout clears the cookie on this browser only;
+  revoking the access flag ends access at once. A user without a stored password hash cannot hold a
+  session. There is no other server-side session revocation.
 
 ### Password checks and login floods
 
@@ -526,7 +529,8 @@ object).
   the ORM. Use `async def` for a verifier that needs the event loop. Login attempts queue in the default
   thread pool. An exception in `verify_password` counts as a wrong password.
 - `login_rate_limiter` is the protection against login floods: an async callable that receives the
-  request and the typed login and returns `False` to refuse (the page answers 429). Without one, failed
+  request and the typed login, stripped of surrounding whitespace and case-folded (so `" ROOT@B.UZ"`
+  arrives as `"root@b.uz"`), and returns `False` to refuse (the page answers 429). Without one, failed
   logins are unbounded and each one writes a history row. Consider a rate limiter on the login route of
   the mount (`<mount>/login`) as well.
 
@@ -551,9 +555,12 @@ object).
   be set from the panel. A model's own primary key is still shown and searchable when its name matches.
 - A user who passes login can do everything by default. `read_only_models`, `exclude_models` and the
   `has_*_permission` methods narrow that.
-- `get_queryset_filters` narrows the list page, foreign-key autocomplete and bulk actions. It is not
-  access control: the change, delete and history pages reach a row by its URL even when those filters
-  hide it. To refuse a row, use the `has_*_permission` methods, which receive the object.
+- `get_queryset_filters` scopes the rows the panel reaches: the list page, foreign-key autocomplete,
+  bulk actions, and the change, delete and history pages, which answer 404 for a row outside it, the
+  same as for a missing row. An edit may move a row out of the scope. The history of a deleted row is
+  hidden (404) for an admin class that defines `get_queryset_filters`. It is still a row scope, not a
+  permission system: to refuse a row by rule, use the `has_*_permission` methods, which receive the
+  object.
 - Every panel user can read Recent actions; see [History pages](#history-pages).
 
 ## Command line

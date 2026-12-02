@@ -187,6 +187,20 @@ def build_query(admin: BoundAdmin, params: ListParams, request: Any) -> Query:
     )
 
 
+def scoped_query(admin: BoundAdmin, pks: list[Any], request: Any) -> Query:
+    standing = build_query(admin, ListParams(search="", page=1, ordering=[], filters={}), request)
+    filters = [*standing.filters, Filter(admin.pk.name, "in", list(pks))]
+    return Query(filters=filters, search=[], ordering=[], joins=[])
+
+
+async def scoped_rows(admin: BoundAdmin, adapter: Adapter, pks: list[Any], request: Any) -> list[Any]:
+    query = scoped_query(admin, pks, request)
+    try:
+        return await adapter.query(admin.info.model, query, 0, len(pks))
+    except RejectedValue:
+        raise BadRequest(_REJECTED_VALUE) from None
+
+
 def _field_filter(admin: BoundAdmin, name: str, field: FieldInfo, raw: str) -> Filter:
     if field.type is FieldType.BOOL:
         if raw not in ("1", "0"):

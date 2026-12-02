@@ -1,3 +1,4 @@
+import hashlib
 import re
 import time
 from decimal import Decimal
@@ -5,12 +6,13 @@ from html import unescape
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
+from itsdangerous import URLSafeTimedSerializer
 from starlette.requests import Request
 
 import devadmin.history
 from devadmin import ConfigError, ModelAdmin, SimpleFilter, create_admin
 from devadmin.adapters.base import Filter
-from devadmin.auth import SESSION_COOKIE, SessionSigner, new_session
+from devadmin.auth import SESSION_COOKIE, Session, SessionSigner, new_session, password_fingerprint
 from devadmin.web.deps import url
 from tests.app.admin import BookAdmin
 from tests.app.models import Account, Author, Book, Status
@@ -121,9 +123,44 @@ async def test_revoked_flag_ends_the_session_and_clears_the_cookie(logged_in, su
     assert _clears(response, SESSION_COOKIE)
 
 
+def _session(client, user) -> Session:
+    return new_session(user.pk, password_fingerprint(client.devadmin.config.secret_key, user.password_hash))
+
+
+@pytest.mark.parametrize("pwd", ["0" * 32, None])
+async def test_a_cookie_with_a_wrong_or_missing_fingerprint_is_refused(client, superuser, pwd):
+    signer = SessionSigner(client.devadmin.config.secret_key, max_age=28800)
+    good = _session(client, superuser)
+    if pwd is None:
+        payload = {"user_pk": good.user_pk, "issued_at": good.issued_at, "csrf": good.csrf}
+        value = URLSafeTimedSerializer(
+            client.devadmin.config.secret_key, salt="devadmin.session", signer_kwargs={"digest_method": hashlib.sha256}
+        ).dumps(payload)
+    else:
+        value = signer.dumps(Session(good.user_pk, good.issued_at, good.csrf, pwd))
+    client.cookies.set(SESSION_COOKIE, value)
+    response = await client.get("/dev-admin/")
+    assert response.status_code == 303 and _clears(response, SESSION_COOKIE)
+    client.cookies.set(SESSION_COOKIE, signer.dumps(good))
+    assert (await client.get("/dev-admin/")).status_code == 200
+
+
+async def test_a_password_change_ends_every_existing_session(make_client, superuser):
+    first, second = make_client(), make_client()
+    assert (await login(first, "root@b.uz", "pw")).status_code == 303
+    assert (await login(second, "root@b.uz", "pw")).status_code == 303
+    await Account.filter(id=superuser.id).update(password_hash="hash:new")
+    for client in (first, second):
+        response = await client.get("/dev-admin/")
+        assert response.status_code == 303 and _clears(response, SESSION_COOKIE)
+    assert (await login(first, "root@b.uz", "pw")).status_code == 401
+    assert (await login(first, "root@b.uz", "new")).status_code == 303
+    assert (await first.get("/dev-admin/")).status_code == 200
+
+
 async def test_tampered_cookie_is_rejected_and_cleared(client, superuser):
     signer = SessionSigner(client.devadmin.config.secret_key, max_age=28800)
-    value = signer.dumps(new_session(superuser.pk))
+    value = signer.dumps(_session(client, superuser))
     client.cookies.set(SESSION_COOKIE, value[:-4] + ("AAAA" if not value.endswith("AAAA") else "BBBB"))
     response = await client.get("/dev-admin/")
     assert response.status_code == 303 and _clears(response, SESSION_COOKIE)
@@ -131,7 +168,7 @@ async def test_tampered_cookie_is_rejected_and_cleared(client, superuser):
 
 async def test_cookie_signed_with_another_key_is_rejected(client, superuser):
     other = SessionSigner("another-secret-key-0123456789", max_age=28800)
-    client.cookies.set(SESSION_COOKIE, other.dumps(new_session(superuser.pk)))
+    client.cookies.set(SESSION_COOKIE, other.dumps(_session(client, superuser)))
     assert (await client.get("/dev-admin/")).status_code == 303
 
 
@@ -140,7 +177,7 @@ async def test_expired_cookie_is_rejected(client, superuser, monkeypatch):
     now = time.time()
     with monkeypatch.context() as patch:
         patch.setattr(time, "time", lambda: now - 28801)
-        value = signer.dumps(new_session(superuser.pk))
+        value = signer.dumps(_session(client, superuser))
     client.cookies.set(SESSION_COOKIE, value)
     response = await client.get("/dev-admin/")
     assert response.status_code == 303 and _clears(response, SESSION_COOKIE)
@@ -236,6 +273,43 @@ async def test_rate_limiter_allowing_lets_the_login_through(make_client, superus
 
     response = await login(make_client(login_rate_limiter=limiter), "root@b.uz", "pw")
     assert response.status_code == 303
+
+
+async def test_rate_limiter_receives_the_stripped_case_folded_login(make_client, superuser):
+    seen = []
+
+    async def limiter(request, login_value):
+        seen.append(login_value)
+        return True
+
+    response = await login(make_client(login_rate_limiter=limiter), "  ROOT@B.UZ ", "pw")
+    assert response.status_code == 303 and seen == ["root@b.uz"]
+
+
+async def test_a_limiter_keyed_on_the_login_refuses_every_spelling(make_client, superuser, adapter):
+    attempts: dict[str, int] = {}
+
+    async def limiter(request, login_value):
+        attempts[login_value] = attempts.get(login_value, 0) + 1
+        return attempts[login_value] <= 2
+
+    client = make_client(login_rate_limiter=limiter)
+    spellings = ("root@b.uz", " Root@b.uz", "ROOT@B.UZ  ")
+    statuses = [(await login(client, spelling, "bad")).status_code for spelling in spellings]
+    assert statuses == [401, 401, 429]
+    refused = await login(client, "\tRoot@B.uz", "pw")
+    assert refused.status_code == 429 and SESSION_COOKIE not in refused.headers.get("set-cookie", "")
+    assert attempts == {"root@b.uz": 4}
+    assert [(e.kind, e.actor_repr) for e in await adapter.history.recent(0, 10)] == [
+        ("login_failed", "Root@b.uz"),
+        ("login_failed", "root@b.uz"),
+    ]
+
+
+async def test_failed_login_records_the_typed_login_stripped(client, superuser, adapter):
+    await login(client, "  Someone@B.uz \t", "pw")
+    [entry] = await adapter.history.recent(0, 10)
+    assert entry.kind == "login_failed" and entry.actor_repr == "Someone@B.uz"
 
 
 async def test_broken_history_does_not_break_login(client, superuser, adapter, monkeypatch, caplog):

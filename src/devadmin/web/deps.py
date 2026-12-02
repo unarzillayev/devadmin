@@ -15,6 +15,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from devadmin.adapters.base import FieldType
 from devadmin.auth import SESSION_COOKIE, Session, load_actor
 from devadmin.config import AdminConfig
+from devadmin.core.listing import scoped_rows
 from devadmin.core.site import BoundAdmin, Site
 from devadmin.core.values import parse_scalar
 from devadmin.history.service import History
@@ -183,17 +184,19 @@ def parse_key(request: Request, admin: BoundAdmin, raw_pk: str) -> Any:
     return pk
 
 
+async def scoped_object(request: Request, admin: BoundAdmin, pk: Any) -> Any:
+    rows = await scoped_rows(admin, ctx_of(request).adapter, [pk], request)
+    if not rows:
+        raise HTTPException(404)
+    return rows[0]
+
+
 async def get_object(request: Request, admin: BoundAdmin, raw_pk: str) -> Any:
-    adapter = ctx_of(request).adapter
-    model = admin.info.model
     try:
         pk = parse_key(request, admin, raw_pk)
     except ValueError:
         raise HTTPException(404) from None
-    obj = await adapter.get(model, pk)
-    if obj is None:
-        raise HTTPException(404)
-    return obj
+    return await scoped_object(request, admin, pk)
 
 
 def _flash_serializer(request: Request) -> URLSafeTimedSerializer:

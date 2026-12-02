@@ -5,7 +5,7 @@ from time import monotonic
 from typing import Any
 
 from devadmin.adapters.base import Filter, Query
-from devadmin.auth.session import Session
+from devadmin.auth.session import Session, password_fingerprint, same_fingerprint
 from devadmin.config import AdminConfig
 
 MAX_LOGIN_LENGTH = 320
@@ -142,5 +142,8 @@ async def load_actor(config: AdminConfig, session: Session) -> Any | None:
         return None
     user = await config.adapter.get(model, pk)
     if user is None or not _may_enter(config, model, user):
+        return None
+    expected = password_fingerprint(config.secret_key, getattr(user, config.password_field))
+    if not same_fingerprint(expected, session.pwd):
         return None
     return user

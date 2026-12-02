@@ -576,20 +576,50 @@ async def test_object_dependent_view_permission(make_logged_in, author, adapter)
     await _insert(adapter, [_stored("models.Book", hidden.id, "Hidden"), _stored("models.Book", free.id, "Free")])
     assert (await client.get(f"{BOOK}/{hidden.id}/history")).status_code == 404
     assert (await client.get(f"{BOOK}/{free.id}/history")).status_code == 200
-    await Book.filter(id=hidden.id).delete()
-    gone = await client.get(f"{BOOK}/{hidden.id}/history")
-    assert gone.status_code == 200 and "This object no longer exists." in gone.text and len(entries_of(gone)) == 1
+    await Book.filter(id=free.id).delete()
+    assert (await client.get(f"{BOOK}/{free.id}/history")).status_code == 404
 
 
-def _patch_get(monkeypatch, adapter, replacement):
-    real_get = adapter.get
+class ScopedBookAdmin(BookAdmin):
+    def get_queryset_filters(self, request):
+        return []
 
-    async def patched(model, pk):
+
+async def test_history_of_a_deleted_row_is_404_when_view_permission_depends_on_the_object(
+    make_logged_in, book, adapter
+):
+    client = make_logged_in(overrides={"models.Book": HiddenBookAdmin})
+    await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
+    await Book.filter(id=book.id).delete()
+    assert (await client.get(f"{BOOK}/{book.id}/history")).status_code == 404
+
+
+async def test_history_of_a_deleted_row_is_404_when_the_admin_scopes_its_rows(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": ScopedBookAdmin})
+    await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
+    assert (await client.get(f"{BOOK}/{book.id}/history")).status_code == 200
+    await Book.filter(id=book.id).delete()
+    assert (await client.get(f"{BOOK}/{book.id}/history")).status_code == 404
+    assert (await client.get(f"{BOOK}/99999/history")).status_code == 404
+
+
+async def test_history_of_a_deleted_row_stays_readable_for_a_plain_admin(logged_in, book, adapter):
+    await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
+    await Book.filter(id=book.id).delete()
+    page = await logged_in.get(f"{BOOK}/{book.id}/history")
+    assert page.status_code == 200 and "This object no longer exists." in page.text and len(entries_of(page)) == 1
+
+
+def _patch_load(monkeypatch, adapter, replacement):
+    real_query = adapter.query
+
+    async def patched(model, query, offset, limit):
         if model is Book:
-            return await replacement()
-        return await real_get(model, pk)
+            found = await replacement()
+            return [] if found is None else [found]
+        return await real_query(model, query, offset, limit)
 
-    monkeypatch.setattr(adapter, "get", patched)
+    monkeypatch.setattr(adapter, "query", patched)
 
 
 async def _raise_runtime_error():
@@ -606,7 +636,7 @@ async def _cancel():
 
 async def test_a_row_that_cannot_be_loaded_shows_a_neutral_line(logged_in, book, adapter, monkeypatch, caplog):
     await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
-    _patch_get(monkeypatch, adapter, _raise_runtime_error)
+    _patch_load(monkeypatch, adapter, _raise_runtime_error)
     page = await logged_in.get(f"{BOOK}/{book.id}/history")
     assert page.status_code == 200 and "This object could not be loaded." in page.text
     assert "no longer exists" not in page.text and f'href="{BOOK}/{book.id}/"' not in page.text
@@ -623,20 +653,29 @@ async def test_a_row_that_cannot_be_loaded_is_404_when_view_permission_depends_o
 ):
     client = make_logged_in(overrides={"models.Book": HiddenBookAdmin})
     await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
-    _patch_get(monkeypatch, adapter, _raise_runtime_error)
+    _patch_load(monkeypatch, adapter, _raise_runtime_error)
+    assert (await client.get(f"{BOOK}/{book.id}/history")).status_code == 404
+
+
+async def test_a_row_that_cannot_be_loaded_is_404_when_the_admin_scopes_its_rows(
+    make_logged_in, book, adapter, monkeypatch
+):
+    client = make_logged_in(overrides={"models.Book": ScopedBookAdmin})
+    await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
+    _patch_load(monkeypatch, adapter, _raise_runtime_error)
     assert (await client.get(f"{BOOK}/{book.id}/history")).status_code == 404
 
 
 async def test_a_row_the_adapter_does_not_find_no_longer_exists(logged_in, book, adapter, monkeypatch):
     await _insert(adapter, [_stored("models.Book", book.id, "Stored")])
-    _patch_get(monkeypatch, adapter, _return_none)
+    _patch_load(monkeypatch, adapter, _return_none)
     page = await logged_in.get(f"{BOOK}/{book.id}/history")
     assert page.status_code == 200 and "This object no longer exists." in page.text
     assert "could not be loaded" not in page.text and len(entries_of(page)) == 1
 
 
 async def test_cancellation_while_loading_the_row_is_never_caught(logged_in, book, adapter, monkeypatch):
-    _patch_get(monkeypatch, adapter, _cancel)
+    _patch_load(monkeypatch, adapter, _cancel)
     with pytest.raises(asyncio.CancelledError):
         await logged_in.get(f"{BOOK}/{book.id}/history")
 

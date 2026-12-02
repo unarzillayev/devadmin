@@ -22,6 +22,7 @@ from devadmin.web.deps import (
     get_admin,
     get_object,
     render,
+    scoped_object,
     search_hint,
     set_flash,
     short_repr,
@@ -437,9 +438,7 @@ async def _write_in_transaction(request: Request, admin: BoundAdmin, obj: Any | 
     async with ctx.adapter.atomic():
         before = None
         if not is_new:
-            obj = await _reload(request, admin, obj)
-            if obj is None:
-                raise HTTPException(404)
+            obj = await scoped_object(request, admin, ctx.adapter.pk_of(obj))
             before = ctx.history.snapshot(obj)
         written = await _perform(request, admin, obj, data)
         if is_new and written is None and _overridden(admin):

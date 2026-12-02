@@ -319,11 +319,12 @@ def unbound_history_proxy():
 
 
 def _set_session_cookie(client, user) -> None:
-    from devadmin.auth import SESSION_COOKIE, SessionSigner, new_session
+    from devadmin.auth import SESSION_COOKIE, SessionSigner, new_session, password_fingerprint
 
     config = client.devadmin.config
     signer = SessionSigner(config.secret_key, max_age=config.session_seconds)
-    client.cookies.set(SESSION_COOKIE, signer.dumps(new_session(user.pk)), domain="testserver.local", path=client.mount)
+    session = new_session(user.pk, password_fingerprint(config.secret_key, getattr(user, config.password_field)))
+    client.cookies.set(SESSION_COOKIE, signer.dumps(session), domain="testserver.local", path=client.mount)
 
 
 @pytest.fixture
