@@ -10,7 +10,7 @@ from starlette.responses import Response
 
 from devadmin.adapters.base import Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
-from devadmin.core.listing import BadRequest, parse_page, scoped_query
+from devadmin.core.listing import BadRequest, minute_text, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
 from devadmin.history.records import ChangeRecord, HistoryEntry
 from devadmin.history.render import DiffRow, printable_line, render_change
@@ -105,7 +105,7 @@ def _when(moment: Any, zone: tzinfo) -> tuple[str, str]:
         return text, text
     aware = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
     local = aware.astimezone(zone)
-    return local.strftime("%Y-%m-%d %H:%M"), local.isoformat()
+    return minute_text(local), local.isoformat()
 
 
 def _row_view(row: DiffRow) -> RowView:

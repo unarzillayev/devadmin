@@ -389,6 +389,10 @@ def _cell(value: Any, field: FieldInfo | None, link: bool, zone: tzinfo) -> Cell
     return Cell(text, None, link, zoned)
 
 
+def minute_text(value: datetime) -> str:
+    return f"{value.year:04d}-{value.month:02d}-{value.day:02d} {value.hour:02d}:{value.minute:02d}"
+
+
 def _in_zone(value: datetime, zone: tzinfo) -> datetime | None:
     try:
         return value.astimezone(zone)
@@ -412,7 +416,7 @@ def display_text(value: Any, field: FieldInfo | None, zone: tzinfo, iso: bool = 
                 suffix = " UTC" if utc is not None else f" UTC{value.strftime('%:z')}"
                 local = utc or value
             value = local
-        return value.isoformat() if iso else value.strftime("%Y-%m-%d %H:%M") + suffix
+        return value.isoformat() if iso else minute_text(value) + suffix
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):
