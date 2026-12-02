@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% macro cell_body(cell) -%}
+{%- if cell.boolean is true -%}<span class="bool yes"><span aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></span>
+{%- elif cell.boolean is false -%}<span class="bool no"><span aria-hidden="true">✗</span><span class="visually-hidden">No</span></span>
+{%- else -%}{{ cell.text }}{%- endif -%}
+{%- endmacro %}
+{% block title %}{{ admin.label_plural }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <span>{{ admin.label_plural }}</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ admin.label_plural }}{% if admin.read_only %} <span class="badge">(read-only)</span>{% endif %}</h1>
+  {% if can_add %}<a class="button" href="{{ url('m', key, 'add') }}">Add {{ admin.label|lower }}</a>{% endif %}
+</div>
+<div class="toolbar">
+  {% if admin.search_fields %}
+  <form class="search" method="get" action="{{ url('m', key, '') }}" role="search">
+    {% for name, value in links.hidden_for_search() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <input type="search" name="q" value="{{ search }}" placeholder="Search by {{ search_hint }}" aria-label="Search {{ admin.label_plural|lower }}">
+    <button type="submit" class="button">Search</button>
+  </form>
+  {% endif %}
+  {% for item in filters %}
+  <div class="filter">
+    <span class="filter-title">{{ item.title }}:</span>
+    {% if item.options %}
+    {% for option in item.options %}{% if option.active %}<a href="{{ option.link }}" class="active" aria-current="true">{{ option.label }}</a>{% else %}<a href="{{ option.link }}">{{ option.label }}</a>{% endif %}{% endfor %}
+    {% elif item.current is not none %}
+    <span class="filter-value">{{ item.current }}</span> <a href="{{ item.clear }}">Clear</a>
+    {% else %}
+    <span class="muted">all</span>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% if action_error %}<div class="form-errors" role="alert"><p>{{ action_error }}</p></div>{% endif %}
+{% set selectable = actions|length > 0 %}
+{% if selectable %}
+<form class="actions-form" method="post" action="{{ url('m', key, 'action') }}" hx-boost="false">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="list_query" value="{{ list_query }}">
+<div class="action-bar">
+  <label for="action-choice">Action</label>
+  <select id="action-choice" name="action">
+    {% for choice in actions %}<option value="{{ choice.name }}">{{ choice.description }}</option>{% endfor %}
+  </select>
+  <button type="submit" class="button">Run</button>
+</div>
+{% endif %}
+<div class="table-wrap">
+  <table class="rows">
+    <thead>
+      <tr>
+        {% if selectable %}<th scope="col" class="select"><input type="checkbox" class="select-all" aria-label="Select all rows on this page" hidden></th>{% endif %}
+        {% for header in headers %}
+        <th scope="col"{% if header.direction %} aria-sort="{{ 'ascending' if header.direction == 'asc' else 'descending' }}"{% endif %}>
+          {% if header.link %}<a href="{{ header.link }}">{{ header.label }}{% if header.direction %} <span class="arrow" aria-hidden="true">{{ '▲' if header.direction == 'asc' else '▼' }}</span>{% endif %}</a>{% else %}{{ header.label }}{% endif %}
+        </th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        {% if selectable %}<td class="select"><input type="checkbox" name="selected" value="{{ row.pk }}" aria-label="Select row {{ row.pk }}"></td>{% endif %}
+        {% for cell in row.cells %}
+        <td>{% if cell.link %}<a href="{{ row.link }}">{{ cell_body(cell) }}</a>{% else %}{{ cell_body(cell) }}{% endif %}</td>
+        {% endfor %}
+      </tr>
+      {% else %}
+      <tr><td class="empty" colspan="{{ headers|length + (1 if selectable else 0) }}">No rows.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if selectable %}</form>{% endif %}
+{% include "_pagination.html" %}
+{% endblock %}

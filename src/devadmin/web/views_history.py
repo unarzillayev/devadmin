@@ -1,0 +1,248 @@
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+
+from devadmin.core.binding import BoundAdmin
+from devadmin.core.listing import BadRequest, parse_page
+from devadmin.core.options import ModelAdmin
+from devadmin.history.records import ChangeRecord, HistoryEntry
+from devadmin.history.render import DiffRow, printable_line, render_change
+from devadmin.web.deps import ctx_of, get_admin, parse_key, render, url
+
+logger = logging.getLogger("devadmin")
+
+router = APIRouter()
+
+PER_PAGE = 50
+SHOWN_LIMIT = 200
+CHANGE_LINES = 20
+_PAST = {"create": "created", "update": "changed", "delete": "deleted"}
+
+
+@dataclass(frozen=True)
+class Shown:
+    head: str
+    full: str
+    more: bool
+
+
+@dataclass(frozen=True)
+class RowView:
+    label: str
+    removed: bool
+    sensitive: bool
+    old: Shown
+    new: Shown
+
+
+@dataclass(frozen=True)
+class ChangeView:
+    op: str
+    note: str
+    rows: list[RowView]
+
+
+@dataclass(frozen=True)
+class ChangeLine:
+    op: str
+    model: str
+    text: str
+    link: str | None
+
+
+@dataclass(frozen=True)
+class EntryView:
+    date: str
+    iso: str
+    actor: str
+    kind: str
+    source: str
+    summary: str
+    changes: list[ChangeView]
+    lines: list[ChangeLine]
+    more: int
+
+
+def _quote(value: str) -> str:
+    return repr(value[:50]) + ("…" if len(value) > 50 else "")
+
+
+def page_number(request: Request) -> int:
+    params: dict[str, str] = {}
+    for name, value in request.query_params.multi_items():
+        if name in params:
+            raise BadRequest(f"parameter {name[:50]!r} is given more than once")
+        params[name] = value
+    page = 1
+    for name, value in params.items():
+        if name != "p":
+            raise BadRequest(f"unknown parameter {_quote(name)}")
+        page = parse_page(value, PER_PAGE)
+    return page
+
+
+def _shown(text: str) -> Shown:
+    return Shown(text[:SHOWN_LIMIT], text, len(text) > SHOWN_LIMIT)
+
+
+def _when(moment: Any) -> tuple[str, str]:
+    if not isinstance(moment, datetime):
+        text = printable_line(moment)
+        return text, text
+    utc = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+    return utc.strftime("%Y-%m-%d %H:%M"), utc.isoformat()
+
+
+def _row_view(row: DiffRow) -> RowView:
+    return RowView(row.label, row.removed, row.sensitive, _shown(row.old), _shown(row.new))
+
+
+def _entry(entry: HistoryEntry, changes: list[ChangeView], lines: list[ChangeLine], more: int) -> EntryView:
+    date, iso = _when(entry.created_at)
+    return EntryView(
+        date=date,
+        iso=iso,
+        actor=printable_line(entry.actor_repr),
+        kind=printable_line(entry.kind),
+        source=printable_line(entry.source),
+        summary=printable_line(entry.summary or ""),
+        changes=changes,
+        lines=lines,
+        more=more,
+    )
+
+
+def _change_view(entry: HistoryEntry, change: ChangeRecord, admin: BoundAdmin) -> ChangeView:
+    op = printable_line(change.op)
+    note = f"This object was {_PAST.get(change.op, op)} by this action." if change.op != entry.kind else ""
+    return ChangeView(op, note, [_row_view(row) for row in render_change(change, admin.fields)])
+
+
+LOADED, GONE, UNLOADABLE = "loaded", "gone", "unloadable"
+
+
+async def _load(request: Request, admin: BoundAdmin, pk: Any) -> tuple[str, Any | None]:
+    try:
+        obj = await ctx_of(request).adapter.get(admin.info.model, pk)
+    except Exception as exc:
+        logger.warning("could not load a %s row for its history page: %s", admin.info.key, type(exc).__name__)
+        return UNLOADABLE, None
+    return (GONE, None) if obj is None else (LOADED, obj)
+
+
+def _object_dependent_view(admin: BoundAdmin) -> bool:
+    options = admin.options
+    return (
+        type(options).has_view_permission is not ModelAdmin.has_view_permission
+        or "has_view_permission" in vars(options)
+    )
+
+
+def _may_see(request: Request, admin: BoundAdmin, obj: Any) -> bool:
+    options = admin.options
+    return options.has_change_permission(request, obj) or options.has_view_permission(request, obj)
+
+
+def _live_text(request: Request, admin: BoundAdmin, obj: Any) -> str | None:
+    try:
+        return printable_line(ctx_of(request).adapter.repr_of(obj))
+    except Exception as exc:
+        logger.warning("could not get the display text of a %s row: %s", admin.info.key, type(exc).__name__)
+        return None
+
+
+def _pages(request: Request, page: int, has_next: bool, *parts: Any) -> dict[str, str | None]:
+    return {
+        "prev_link": url(request, *parts, p=page - 1 if page > 2 else None) if page > 1 else None,
+        "next_link": url(request, *parts, p=page + 1) if has_next else None,
+    }
+
+
+async def history_page(request: Request, key: str, raw_pk: str) -> Response:
+    ctx = ctx_of(request)
+    admin = get_admin(request, key)
+    page = page_number(request)
+    try:
+        pk = parse_key(request, admin, raw_pk)
+    except ValueError:
+        raise HTTPException(404) from None
+    state, obj = await _load(request, admin, pk)
+    if state == LOADED and not _may_see(request, admin, obj):
+        raise HTTPException(404)
+    if state == UNLOADABLE and _object_dependent_view(admin):
+        raise HTTPException(404)
+    object_pk = str(pk)
+    found = await ctx.adapter.history.object_history(admin.info.key, object_pk, (page - 1) * PER_PAGE, PER_PAGE + 1)
+    entries = found[:PER_PAGE]
+    views = [
+        _entry(entry, [_change_view(entry, change, admin) for change in entry.changes], [], 0) for entry in entries
+    ]
+    stored_reprs = [change.object_repr for entry in entries for change in entry.changes if change.object_repr]
+    object_text = _live_text(request, admin, obj) if state == LOADED else None
+    if object_text is None:
+        object_text = printable_line(stored_reprs[0]) if stored_reprs else f"#{printable_line(object_pk)}"
+    return render(
+        request,
+        "history.html",
+        admin=admin,
+        key=key,
+        object_key=printable_line(object_pk),
+        object_text=object_text,
+        object_state=state,
+        object_link=url(request, "m", key, pk, "") if state == LOADED else None,
+        entries=views,
+        page=page,
+        **_pages(request, page, len(found) > PER_PAGE, "m", key, pk, "history"),
+    )
+
+
+class _Visible:
+    def __init__(self, request: Request) -> None:
+        self.request = request
+        self.admins: dict[str, BoundAdmin | None] = {}
+
+    def __call__(self, model_key: str) -> BoundAdmin | None:
+        if model_key not in self.admins:
+            try:
+                admin = ctx_of(self.request).site.get(model_key)
+            except KeyError:
+                admin = None
+            if admin is not None and not admin.options.has_view_permission(self.request):
+                admin = None
+            self.admins[model_key] = admin
+        return self.admins[model_key]
+
+
+def _line(request: Request, change: ChangeRecord, visible: _Visible) -> ChangeLine:
+    op = printable_line(change.op)
+    object_pk = printable_line(change.object_pk)
+    admin = visible(change.model_key) if isinstance(change.model_key, str) else None
+    if admin is None:
+        return ChangeLine(op, printable_line(change.model_key), f"#{object_pk}", None)
+    text = printable_line(change.object_repr) if change.object_repr else f"#{object_pk}"
+    return ChangeLine(op, admin.label, text, url(request, "m", change.model_key, change.object_pk, "history"))
+
+
+@router.get("/history")
+async def recent_page(request: Request) -> Response:
+    ctx = ctx_of(request)
+    page = page_number(request)
+    found = await ctx.adapter.history.recent((page - 1) * PER_PAGE, PER_PAGE + 1)
+    visible = _Visible(request)
+    views = []
+    for entry in found[:PER_PAGE]:
+        lines = [_line(request, change, visible) for change in entry.changes[:CHANGE_LINES]]
+        views.append(_entry(entry, [], lines, max(len(entry.changes) - CHANGE_LINES, 0)))
+    return render(
+        request,
+        "recent.html",
+        entries=views,
+        page=page,
+        **_pages(request, page, len(found) > PER_PAGE, "history"),
+    )

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<section class="card error-page">
+  <h1>{{ title }}</h1>
+  <p>{{ message }}</p>
+  <p><a href="{{ url() if signed_in else url('login') }}">{{ "Back to the home page" if signed_in else "Go to the login page" }}</a></p>
+</section>
+{% endblock %}

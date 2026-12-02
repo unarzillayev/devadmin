@@ -1,0 +1,665 @@
+# devadmin
+
+devadmin is a developer admin panel for FastAPI projects, in the spirit of Django's admin. You mount it
+at a URL and every model of your project gets a list page, search, filters, forms and delete pages,
+with per-model overrides in a `ModelAdmin` class. Every change made through the panel is recorded in a
+per-object history that stores the old and the new values.
+
+The core does not depend on an ORM. Version 0.1.0 ships one adapter, for Tortoise ORM.
+
+## Contents
+
+- [Requirements and install](#requirements-and-install)
+- [Quick start](#quick-start)
+- [Configuration reference](#configuration-reference)
+- [Customising a model](#customising-a-model)
+- [How the panel writes](#how-the-panel-writes)
+- [How the panel deletes](#how-the-panel-deletes)
+- [History](#history)
+- [Access and security](#access-and-security)
+- [Command line](#command-line)
+- [Limitations of 0.1.0](#limitations-of-010)
+- [Development](#development)
+
+## Requirements and install
+
+- Python 3.12 or newer.
+- FastAPI, Jinja2, itsdangerous and python-multipart are installed with the package.
+- Tortoise ORM 0.25.x comes with the `tortoise` extra. Install the package with that extra.
+
+The package is not published on PyPI. Install it from its git repository or from a local checkout.
+`<your git URL>` and `<tag>` below are placeholders for your repository's URL and the release tag.
+
+```bash
+pip install "devadmin[tortoise] @ git+<your git URL>@<tag>"
+pip install -e "/path/to/devadmin[tortoise]"
+```
+
+With Poetry, in `pyproject.toml`:
+
+```toml
+[tool.poetry.dependencies]
+devadmin = { git = "<your git URL>", tag = "<tag>", extras = ["tortoise"] }
+```
+
+## Quick start
+
+The examples use a project package `myproject` with a Tortoise app labelled `models` that contains a
+`User` model with the fields `email`, `password_hash`, `is_superuser` and `is_active`.
+
+**1. Add the history models to your Tortoise app.** devadmin keeps its history in two tables, defined
+as Tortoise models in `devadmin.adapters.tortoise.models`. Add that module to the same app (and so the
+same connection) as your own models:
+
+```python
+TORTOISE_ORM = {
+    "connections": {"default": DATABASE_URL},
+    "apps": {
+        "models": {
+            "models": ["myproject.models", "devadmin.adapters.tortoise.models", "aerich.models"],
+            "default_connection": "default",
+        },
+    },
+}
+```
+
+**2. Write the configuration** in a module of its own, so the web application and the command line can
+both import it:
+
+```python
+# myproject/admin_panel.py
+from tortoise import Tortoise, connections
+
+from devadmin import AdminConfig
+from devadmin.adapters.tortoise import TortoiseAdapter
+from myproject.security import verify_password
+from myproject.settings import DEVADMIN_SECRET_KEY, TORTOISE_ORM
+
+
+async def init_db() -> None:
+    await Tortoise.init(config=TORTOISE_ORM)
+
+
+config = AdminConfig(
+    adapter=TortoiseAdapter(),
+    user_model="models.User",
+    login_field="email",
+    password_field="password_hash",
+    verify_password=verify_password,
+    secret_key=DEVADMIN_SECRET_KEY,
+    admin_modules=["myproject.admin"],
+    exclude_models=["models.Aerich"],
+    startup=init_db,
+    shutdown=connections.close_all,
+)
+```
+
+`verify_password(plain, hashed)` is your project's own password check. `secret_key` must be at least
+16 characters; keep it secret, it signs the panel's cookies. `exclude_models=["models.Aerich"]` keeps
+aerich's bookkeeping table out of the panel; leave it out if you do not use aerich, because an unknown
+model name stops the application. `startup` and `shutdown` are used only by the command line.
+
+**3. Mount the panel:**
+
+```python
+# myproject/main.py
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from tortoise import connections
+
+from devadmin import create_admin
+from myproject.admin_panel import config, init_db
+
+admin = create_admin(config)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    await init_db()
+    await admin.state.devadmin.ready()
+    yield
+    await connections.close_all()
+
+
+app = FastAPI(lifespan=lifespan)
+app.mount("/dev-admin", admin)
+```
+
+`create_admin` returns a FastAPI application. It does not read the models yet, because a host normally
+starts its ORM in a lifespan handler, after import. The panel builds its registry on the first request.
+`await admin.state.devadmin.ready()` builds it at startup instead, so a configuration error stops the
+application before it serves anything. The panel has no environment switches of its own: it behaves the
+same wherever it is mounted.
+
+**4. Create the two history tables** with your migration tool. The package ships models, not
+migrations. With aerich:
+
+```bash
+aerich migrate --name devadmin_history
+aerich upgrade
+```
+
+**5. Grant yourself access.** Access is one boolean column on your user table (`is_superuser` by
+default). Set it with the command line; see [Command line](#command-line):
+
+```bash
+devadmin grant you@example.com --config myproject.admin_panel:config
+```
+
+**6. Open the panel** at `https://<your host>/dev-admin/` and log in with your own email and password.
+
+The session cookie is `Secure` by default, so the browser returns it only over HTTPS (browsers make an
+exception for `localhost`). To use the panel over plain HTTP on another host, pass
+`secure_cookies=False`.
+
+## Configuration reference
+
+Configuration is a Python object, not environment variables: your project reads its own settings and
+passes the values in.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `adapter` | adapter object | required | `TortoiseAdapter()`. `TortoiseAdapter(connection_name=...)` selects a named connection. |
+| `user_model` | `str` | required | Model key of your user table, `"<app label>.<ModelName>"`, for example `"models.User"`. |
+| `login_field` | `str` | required | String field typed into the login form. |
+| `password_field` | `str` | required | Field holding the stored password hash. |
+| `verify_password` | `Callable[[str, str], bool]` | required | `verify_password(plain, hashed)`. Only a return value of `True` lets the user in. May be `async def`. |
+| `secret_key` | `str` | required | At least 16 characters. Signs the session, CSRF and message cookies. |
+| `access_flag` | `str` | `"is_superuser"` | Boolean field that must be true to enter the panel. |
+| `title` | `str` | `"devadmin"` | Shown in the page header and the browser tab. |
+| `allowed_ips` | `list[str]` | `[]` | Addresses or networks (`"10.0.0.0/8"`) allowed to reach the panel. Empty means no restriction. |
+| `client_ip` | `Callable[[Request], str] \| None` | `None` | Returns the real client address of a request. Without it the panel uses the address of the direct peer. |
+| `login_rate_limiter` | `Callable[[Request, str], Awaitable[bool]] \| None` | `None` | Called with the request and the typed login before each login attempt. Returning `False` refuses the attempt. |
+| `admin_modules` | `list[str]` | `[]` | Modules that hold your `ModelAdmin` classes. |
+| `read_only_models` | `list[str]` | `[]` | Model keys that can be viewed but not added to, changed or deleted from. |
+| `exclude_models` | `list[str]` | `[]` | Model keys left out of the panel. |
+| `groups` | `dict[str, list[str]] \| None` | `None` | Sidebar groups, group name to model keys. By default a model's group is named after the Python module that defines it. |
+| `sensitive_patterns` | `tuple[str, ...]` | `("password", "secret", "token", "hash")` | A field whose name contains one of these (case-insensitive) is sensitive. |
+| `session_seconds` | `int` | `28800` | Session lifetime in seconds (8 hours). |
+| `secure_cookies` | `bool` | `True` | Marks the panel's cookies `Secure`. |
+| `exact_count_threshold` | `int` | `100_000` | Above this estimated row count an unfiltered list shows "about N rows" and previous/next links instead of page numbers. Estimates come from PostgreSQL only. |
+| `max_cascade_rows` | `int` | `1000` | Largest number of related rows a delete may affect. |
+| `startup` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line before it works, to start your ORM. The web panel ignores it. |
+| `shutdown` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line afterwards. The web panel ignores it. |
+
+The configuration is validated when the registry is built (the first request, or `ready()`), and
+`allowed_ips` already in `create_admin`. A wrong value stops the application with a `ConfigError` that
+lists every problem, one per line, each naming the field, for example
+`AdminConfig.secret_key: must be a string of at least 16 characters` or
+`AdminConfig.access_flag: models.User has no field 'is_staff'`. The checks cover the model and field
+names (the login field must be a string field and the access flag a boolean field), the model lists,
+`groups`, `sensitive_patterns`, `secret_key`, the three numbers, `allowed_ips`, `startup` and `shutdown`.
+
+## Customising a model
+
+Every model appears in the panel with defaults. To change how one model behaves, write a `ModelAdmin`
+subclass, register it with `@register("<app label>.<ModelName>")`, and list its module in
+`admin_modules`. The example is for an `Order` model with `number` (unique string), `customer`
+(foreign key to `User`), `status` (enum), `total` (decimal) and `paid_at` (nullable date-time). Its
+action calls a host service, `order_service.cancel(order_id)`, that opens and commits its own
+transaction; see [How the panel writes](#how-the-panel-writes) for what that means for history.
+
+```python
+# myproject/admin.py
+from devadmin import ModelAdmin, SimpleFilter, action, display, register
+from devadmin.adapters.base import Filter
+from myproject.services import orders as order_service
+
+
+class PaidFilter(SimpleFilter):
+    title = "Payment"
+    parameter = "paid"
+
+    def lookups(self, request):
+        return [("yes", "Paid"), ("no", "Not paid")]
+
+    def filters(self, value):
+        return [Filter("paid_at", "isnull", value == "no")]
+
+
+@register("models.Order")
+class OrderAdmin(ModelAdmin):
+    list_display = ["id", "number", "customer__email", "status", "is_large"]
+    search_fields = ["=id", "^number", "customer__email"]
+    list_filter = ["status", PaidFilter]
+    list_per_page = 100
+    fieldsets = [
+        (None, {"fields": ["number", "customer", "status", "total"]}),
+        ("Payment", {"fields": ["paid_at"], "collapsed": True}),
+    ]
+    readonly_fields = ["status"]
+    actions = ["cancel"]
+
+    @display(label="Large", boolean=True, ordering="total")
+    def is_large(self, obj):
+        return obj.total >= 1000
+
+    @action(description="Cancel selected orders", confirm=True)
+    async def cancel(self, request, objects):
+        for order in objects:
+            await order_service.cancel(order.id)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+```
+
+The panel imports the modules in `admin_modules` when it builds its registry. It applies only the
+registrations made in those modules or their submodules, so a class registered elsewhere, or for
+another panel, does not leak in. A submodule counts once it is imported, for example by its package's
+`__init__.py`. Registering two different classes for the same model is an error.
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `list_display` | primary key and up to five scalar fields | Columns. Each entry is a field, a path across foreign keys (`"customer__email"`), or the name of a method on the class that takes the object. Decorate a method with `@display(label=, ordering=, boolean=)`: `ordering` is the path the column sorts by (without it the column is not sortable), `boolean=True` shows a yes/no mark. |
+| `list_display_links` | the first column | Columns that link to the object's page. Each must be in `list_display`. |
+| `search_fields` | `=` primary key, `^` every unique string field | Fields or paths searched by the search box. Prefix `=` for an exact match (string, text, integer, decimal and UUID fields; case-insensitive for text), `^` for starts-with, none for contains; the last two need a string or text field and ignore case. Each word of the query must match at least one field; a quoted phrase counts as one word. |
+| `list_filter` | boolean and enum fields | Field names of the model itself (boolean, enum or foreign-key fields; no paths), or `SimpleFilter` subclasses. `q`, `p` and `o` are reserved parameter names. |
+| `ordering` | primary key, descending | Paths, `"-"` prefix for descending. The primary key is always added last, so the order is stable. |
+| `list_per_page` | `50` | Rows per page, a positive integer. |
+| `list_select_related` | none | Foreign-key paths to join when loading the list. Paths used in `list_display` are joined without it. |
+| `fields` | every non-sensitive field | Fields shown in the form, in this order. Cannot be combined with `fieldsets`. |
+| `exclude` | none | Fields removed from the form. |
+| `fieldsets` | none | `[(title or None, {"fields": [...], "collapsed": True})]`. `collapsed` is optional; a collapsed group opens when one of its fields has an error. |
+| `readonly_fields` | none | Form fields shown but not editable. Each must be in the form. |
+| `actions` | none | Names of methods decorated with `@action` (or such functions). Bulk "Delete selected" is built in and needs no entry. |
+| `transactional` | `False` | Runs an overridden `save_model`, `delete_model` and every action of the class inside one transaction with its history. See [How the panel writes](#how-the-panel-writes). |
+
+A `SimpleFilter` subclass sets `title` and `parameter` and implements `lookups(request)`, which returns
+`(value, label)` pairs, and `filters(value)`, which returns a list of
+`devadmin.adapters.base.Filter(path, op, value)`. `op` is one of `"eq"`, `"iexact"`, `"istartswith"`,
+`"icontains"`, `"isnull"`, `"in"`. A value that is not one of the lookups is refused with a 400.
+
+`@action(description=, confirm=False, permission="change", transactional=False)` declares an action.
+The method is called as `action(request, objects)`, sync or async, with the selected rows that still
+exist. `confirm=True` shows a confirmation page first. `permission` is `"view"`, `"change"` or
+`"delete"`; the panel checks the matching `has_*_permission` for every selected row. If the method
+returns a Starlette `Response`, the panel returns it; otherwise it redirects to the list with a message.
+
+### Hooks
+
+| Method | Default | Meaning |
+|---|---|---|
+| `has_view_permission(request, obj=None)` | `True` | `False` hides the model from the sidebar and answers its pages with 404. |
+| `has_add_permission(request)` | `True` | `False` removes the add page. |
+| `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
+| `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
+| `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page, to the autocomplete of foreign keys that point at this model, and to the rows an action or "Delete selected" receives. |
+| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. |
+| `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
+
+For a model in `read_only_models` the panel replaces the add, change and delete permissions with a
+refusal, whatever the class says.
+
+### Defaults
+
+A model with no class gets: the primary key and up to five scalar fields as columns (foreign keys,
+many-to-many, JSON, long text and sensitive fields are skipped); search by exact primary key and by the
+start of each unique string field; a filter for each boolean and enum field; newest first by primary
+key; 50 rows per page; a form with every non-sensitive field. Primary keys of existing rows, generated
+keys, automatic timestamps, many-to-many fields and field types the adapter does not support are
+read-only in the form.
+
+The search of a model also serves the autocomplete box of every foreign key that points at it. A
+model with no class is therefore found in those boxes only by its key and its unique string fields;
+give the target model `search_fields` (for example `["name"]`) to find its rows by name.
+
+### Validation
+
+Every option is checked when the registry is built. A wrong option name, an unknown field, a sensitive
+field in a list, a column that cannot be sorted or a method with the wrong signature stops the
+application with a `ConfigError` naming the class and the option, for example
+`OrderAdmin.list_display: 'totl' is not a field, a path or a method of OrderAdmin` or
+`OrderAdmin.list_filters: not a supported option (did you mean 'list_filter'?); prefix helper constants with an underscore`.
+Class attributes that are not options must start with an underscore.
+
+## How the panel writes
+
+Read this before you let the panel touch production data.
+
+- An untouched Save writes nothing and records nothing. Only fields the user actually changed are
+  written.
+- The panel's own create and update, and the history entry for it, commit in one transaction, or
+  neither does.
+- For an ordinary model the adapter writes only the changed columns. A model with its own `save()`
+  method or a `pre_save` handler is saved whole, because such code may change other columns; for those
+  models a concurrent change to another column of the same row can be overwritten, as with any full ORM
+  save. For ordinary models `post_save` handlers receive the list of written fields instead of `None`.
+- The last write wins between a form's GET and its POST. A field the user did not touch is not written.
+  But if another user changed a field after this form was loaded, and this user saves the form with that
+  field still showing the old value, the old value is written back. Django's admin behaves the same way.
+  History shows it.
+- The database's own rejections (unique, foreign key, not-null, field validators) are shown as an error
+  on the form. Any other error is a 500 page with the traceback in the log (logger `devadmin`).
+- An overridden `save_model` or `delete_model`, and an action, run outside any transaction the panel
+  opens. Host services open their own transactions and send side effects (queue messages, emails) after
+  their commit; wrapping them would turn their commit into a savepoint and fire those side effects
+  before the real commit. The panel snapshots the rows before the call, reloads them after it, and
+  records the difference it observed in a separate step. So a crash between the two loses that one
+  history entry, and a call that fails part-way can leave partial effects.
+- When an overridden `save_model` or an action raises, the panel shows the error and records nothing,
+  so the partial effects of the failed call are not in history; a failed action's message says that
+  some changes may have been applied. An overridden `delete_model` without `transactional` is observed
+  even when it fails; see [With an overridden `delete_model`](#with-an-overridden-delete_model).
+- Set `transactional = True` on the class, or `transactional=True` on an action, when the code does
+  plain ORM writes only. It then runs inside one transaction with its history, like the panel's own
+  writes.
+- For a create, an overridden `save_model` must return the created object. If it returns `None`, the
+  row is saved but no history is recorded, and the panel says so.
+- History for an action covers the selected rows only: a row that changed is recorded as an update, a
+  row that disappeared as a delete. Rows of other models the action changed are not recorded.
+- A decimal value that needs more digits than Python's decimal context precision (28 by default,
+  counting the field's decimal places) is refused on create and update with `<Field> is out of range`,
+  before anything is written. A decimal error raised by your own `save()` or `pre_save` code is not
+  converted and surfaces as itself.
+
+## How the panel deletes
+
+- Delete is available on every model by default and is a real delete. For "deactivate" instead,
+  override `delete_model` or add an action. `read_only_models` and `has_delete_permission` turn delete
+  off.
+- Deleting is two steps. The confirmation page lists the rows the database will delete by cascade, the
+  rows whose reference will be set to empty, and the rows that block the delete, grouped by model, the
+  first 100 per model with a count of the rest.
+- The page shows the display text of those related rows even for models the user may not view
+  (without a link), because the database removes them regardless and the page must say what will
+  happen. Form pages, by contrast, show only the stored key of a foreign-key target the user may not
+  view.
+- Many-to-many links are counted on the page only for relations whose link rows the database removes
+  by cascade. They are not recorded in history. Deleting an object that still has a many-to-many link
+  declared with `on_delete=RESTRICT` (or `NO_ACTION`) is refused by the database, and the panel shows
+  the refusal.
+- On confirmation, inside one transaction, the related rows are collected again, every affected row is
+  snapshotted, the object is deleted, and the object, every cascaded row and every unlinked row are
+  recorded under one history action.
+- A delete that would affect more than `max_cascade_rows` (default 1000) related rows is refused with
+  the totals per model. A cleanup of that size belongs in a script.
+- A delete is refused when blocking rows exist, when it would cascade into a read-only model, and when
+  it would cascade into a model the user may not delete from. A model in `exclude_models` never stops a
+  cascade: its rows are deleted and recorded like any other.
+- There is no row lock. Rows another transaction creates between the check and the delete are removed
+  by the database's cascade without a history record.
+- "Delete selected" on the list page uses the same flow for the whole selection.
+
+### With an overridden `delete_model`
+
+- Blocking rows are shown but do not stop the call, since your routine may deal with them. The other
+  refusals above still apply.
+- Before calling your routine the panel collects: the selected objects, their cascade closure, the rows
+  a plain delete would unlink, and up to 100 rows that would block a plain delete. After the routine
+  returns it reads those rows again and records what it finds, under one action: a row that is gone is
+  a delete, a row that changed is an update (a soft delete, for example). This holds with and without
+  `transactional`.
+- Anything the routine touches outside that set is not recorded: other tables, children of blocking
+  rows, blocking rows beyond the first 100. A routine that does more should write its own history with
+  [`devadmin.history.action`](#recording-history-from-your-own-code).
+- The message comes from what was observed. A soft delete reads `<Model> "<object>" was changed by its
+  delete routine.`, not "was deleted"; a routine that changed nothing says so.
+- When a routine without `transactional` raises part-way, the panel reads the collected rows again all
+  the same and records what was already done under an action with the summary
+  `delete (failed part-way)`. The error page says how many objects and related rows were affected
+  before the error. With `transactional = True` a failure rolls everything back and nothing is
+  recorded.
+
+## History
+
+### What is recorded
+
+- Every create, update and delete made through the panel, and every action that changed a selected
+  row.
+- Every login and failed login, as an entry with no object changes (shown under "Recent actions").
+- Every `devadmin grant` and `devadmin revoke` that changed the access flag.
+- Changes your own code records with `devadmin.history.action` (below).
+
+Changes made anywhere else are not recorded: devadmin uses no ORM signals.
+
+### What an entry contains
+
+An entry is one action with one change per affected object.
+
+- The action: time, actor (id and a text snapshot; there is no foreign key to the user table, actor
+  `system` when there is none), kind (`create`, `update`, `delete`, `action`, `custom`, `login`,
+  `login_failed`), summary, source (`panel` or `code`), client address and a JSON `meta`.
+- Each change: model key, primary key as text, the object's text representation, the operation
+  (`create`, `update` or `delete`), the changed fields with their old and new values, a snapshot of the
+  full row (after a create or update, before a delete), and the label and type of every field at the
+  time of writing.
+
+Values are stored in a JSON form that describes itself: decimals and dates as strings, enums as value
+and label, foreign keys as the target's key and text, so they still read correctly after the target is
+deleted.
+
+History is rendered from the stored rows only and never loaded back into model classes, so it stays
+readable after schema changes. A field that no longer exists is shown with its stored label and marked
+"(removed)".
+
+Sensitive fields are masked: a change records only that the field changed, with no values, and
+snapshots hold no value for them. `exclude` is a form-layout option, not access control: fields it
+removes from the form still appear in history. Use `sensitive_patterns` to hide a value everywhere.
+
+### History pages
+
+- Each object's change page links to its history, newest first, at
+  `<mount>/m/<model key>/<primary key>/history`. The page opens on the same rule as the change page:
+  change or view permission on the object.
+- The history of a deleted object stays reachable at that address, with the line
+  "This object no longer exists.".
+- If the row exists but cannot be loaded (for example, its stored enum value is no longer in the
+  enum), the page shows the stored history with the line "This object could not be loaded.". If the
+  model's admin class overrides `has_view_permission`, it answers 404 instead, because the per-object
+  rule cannot be evaluated.
+- `<mount>/history` ("Recent actions") lists recent actions across all models and is open to every
+  panel user. Action summaries written by host code and other users' display names are visible there
+  to all of them. It decides by model-level view permission only, so the display text of a row hidden
+  by an object-level rule can appear there; its link then answers 404.
+
+### Recording history from your own code
+
+`devadmin.history.action(...)` lets service code write to the same history:
+
+```python
+from tortoise.transactions import in_transaction
+
+from devadmin import history
+from myproject.models import Order, Status
+
+
+async def cancel_order(order_id: int, actor=None) -> None:
+    async with in_transaction():
+        order = await Order.get(id=order_id)
+        async with history.action(actor=actor, summary="Cancelled by support") as act:
+            before = history.snapshot(order)
+            order.status = Status.cancelled
+            await order.save()
+            await act.record_update(order, before=before)
+```
+
+- `history.action(actor=, summary=, kind="custom", source="code", ip=None, meta=None)`. `actor` is a
+  user object or `None` for `system`. `kind` and `source` take the values listed above.
+- Inside the block, `await act.record_update(obj, before=snapshot)` records an update; take the
+  snapshot with `history.snapshot(obj)` before changing the object. `await act.record_create(obj)`
+  records a new row. An update that changed nothing records nothing.
+- The block writes its entry when it ends. It joins the transaction your code has open, so the data and
+  the history commit or roll back together. With no transaction open, your writes and the history entry
+  commit separately.
+- Nested blocks merge into the outer action. An inner block that raises, where the exception is then
+  caught, drops its records while its data writes may still commit. Run such inner work inside
+  `config.adapter.atomic()` so that its writes roll back with it.
+- `devadmin.history` works in a process that has called `create_admin`; otherwise it raises
+  `RuntimeError("devadmin is not configured")`. If a process creates more than one panel, it is bound
+  to the first, and code that records for another panel uses `admin.state.devadmin.history`.
+- A service that records its own history and is called from a panel action or an overridden
+  `save_model` produces two entries for the same change: its own, and the panel's.
+
+### Retention and tables
+
+Nothing is purged automatically. `devadmin purge-history` is the only thing that deletes history; see
+[Command line](#command-line).
+
+The tables are `devadmin_action` (one row per action) and `devadmin_change` (one row per affected
+object).
+
+## Access and security
+
+### Who can log in
+
+- Login uses your own user table: `user_model`, `login_field`, `password_field`, your
+  `verify_password(plain, hashed)`, and one boolean column, `access_flag` (`is_superuser` by default).
+  If the model has an `is_active` field, it must be true as well.
+- The login is matched exactly first; if no row matches, a single case-insensitive match is accepted.
+- Never let your API write the access flag. Grant it only with `devadmin grant` or from inside the
+  panel, where the change is recorded in history.
+- The panel has its own signed session cookie, scoped to the mount path, `HttpOnly`, `SameSite=Strict`
+  and `Secure` unless `secure_cookies=False`. It lasts `session_seconds` (8 hours by default) from login
+  and is not extended by activity. Your API's tokens never open the panel.
+- The user row and the access flag are checked again on every request, so revoking the flag ends access
+  at once.
+- There is no server-side session revocation. Logging out only clears the cookie, and a password change
+  does not end existing sessions. A stolen cookie stays valid until it expires or the flag is revoked.
+
+### Password checks and login floods
+
+- A synchronous `verify_password` runs in a worker thread, so it must be thread-safe and must not touch
+  the ORM. Use `async def` for a verifier that needs the event loop. Login attempts queue in the default
+  thread pool. An exception in `verify_password` counts as a wrong password.
+- `login_rate_limiter` is the protection against login floods: an async callable that receives the
+  request and the typed login and returns `False` to refuse (the page answers 429). Without one, failed
+  logins are unbounded and each one writes a history row. Consider a rate limiter on the login route of
+  the mount (`<mount>/login`) as well.
+
+### Network and requests
+
+- `allowed_ips` limits the panel to addresses or networks. Behind a proxy, give `client_ip`, a function
+  that returns the real client address of a request; only your project knows how many proxies sit in
+  front of it. The same address is stored with each history entry.
+- One guard handles every request to the panel: the IP allowlist, authentication, a CSRF token on
+  every request other than GET, HEAD and OPTIONS, and security headers (`Cache-Control: no-store`,
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and the
+  Content-Security-Policy
+  `default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`). WebSocket
+  connections to the panel are refused.
+- Unknown query parameters, unknown sort columns and undeclared filters are answered with 400.
+
+### Sensitive fields and permissions
+
+- A field whose name contains one of `sensitive_patterns` (`password`, `secret`, `token`, `hash` by
+  default) is hidden from lists and forms and masked in history. It cannot be named in `list_display`,
+  `search_fields`, `list_filter`, `fields`, `fieldsets` or `readonly_fields`. Passwords therefore cannot
+  be set from the panel. A model's own primary key is still shown and searchable when its name matches.
+- A user who passes login can do everything by default. `read_only_models`, `exclude_models` and the
+  `has_*_permission` methods narrow that.
+- `get_queryset_filters` narrows the list page, foreign-key autocomplete and bulk actions. It is not
+  access control: the change, delete and history pages reach a row by its URL even when those filters
+  hide it. To refuse a row, use the `has_*_permission` methods, which receive the object.
+- Every panel user can read Recent actions; see [History pages](#history-pages).
+
+## Command line
+
+Access to the panel is one boolean column on your user table (`access_flag`, default `is_superuser`).
+Never make that column writable through your own API: grant it with this command, or from inside the
+panel.
+
+```bash
+devadmin grant <login> --config myproject.admin_panel:config
+devadmin grant <login> --ignore-case --config myproject.admin_panel:config
+devadmin revoke <login> --config myproject.admin_panel:config
+devadmin purge-history --older-than 365d --config myproject.admin_panel:config
+```
+
+`python -m devadmin ...` works the same way.
+
+`--config` is required on every command. It is `module:attribute`, imported with the current directory
+on `sys.path` (run it from your project root). The attribute is either an `AdminConfig` or a callable
+with no arguments (sync or async) that returns one.
+
+The command does not start your ORM. Give the config a `startup` and a `shutdown` coroutine, as in the
+[Quick start](#quick-start); the command awaits `startup()` before its work and `shutdown()` afterwards,
+even when the work fails. Without a `startup` that initialises Tortoise, `grant` fails with
+`error: AdminConfig.user_model: unknown model 'models.User'` and similar lines, because no model is
+known yet.
+
+**grant** needs the login exactly as stored. If the only match differs in case, nothing is changed and
+the command fails with `did you mean <stored login>?`; re-run with that exact value, or pass
+`--ignore-case` to accept that single case-insensitive match (the result line then ends with
+`(matched case-insensitively)`). **revoke** accepts an exact match or, if there is none, a single
+case-insensitive match without a flag, since it only takes access away. When several users match, both
+commands refuse and change nothing.
+
+Both set the access flag and record the change in the history (actor `system`, summary `grant via CLI`
+or `revoke via CLI`) in one transaction. Running them twice is harmless: a user who already has the
+requested value is left untouched. `grant` warns when the account is inactive or has no password,
+because it cannot log in to the panel until that is fixed. `revoke` never deletes anything.
+
+**purge-history** deletes whole actions, with their changes, older than the given age, in batches.
+`--older-than` takes a whole number of days written as `<N>d`. A value under 30 days also needs
+`--yes`. Schedule it from your host (cron, a scheduled task), for example once a day:
+
+```bash
+devadmin purge-history --older-than 365d --config myproject.admin_panel:config
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | The command failed: unknown, ambiguous or only case-insensitively matching login on `grant`; the config cannot be loaded or is invalid; startup, shutdown or the database failed. The message says which. |
+| `2` | Bad command-line usage. |
+| `130` | Interrupted (Ctrl-C). Check the result in the panel or re-run the command: it is safe to repeat. |
+
+Errors are one line on stderr starting with `error: `, warnings start with `warning: `. Add
+`--traceback` to see the full traceback of an unexpected error.
+
+## Limitations of 0.1.0
+
+- The interface is in English only.
+- Rows cannot be edited on the list page. There are no inlines.
+- There is no revert and no recovery of deleted objects. The stored history has the data for both.
+- Many-to-many relations are shown read-only, and their link rows are not recorded in history.
+- There is no CSV import or export.
+- Tortoise ORM is the only adapter. The adapter interface is internal and may change.
+- History tables and your models must share one database connection.
+- A row whose primary key is exactly `.` or `..` cannot be opened: browsers normalise such URL
+  segments away.
+- A foreign key to a model whose own primary key is a one-to-one relation is shown as unsupported,
+  because Tortoise 0.25 creates no column for it.
+- `list_per_page` has no upper bound, but an action takes at most about 1000 selected rows at once (the
+  form parser's field limit), and there is no "select all rows across pages".
+- History shows the values of fields hidden from the form with `exclude` (see [History](#history)).
+- The history pages do not show the client address, and there is no page for a single action.
+- Recent actions loads every change of each action it lists, so an action with thousands of changes
+  (a large delete, for example) makes that page heavy.
+- On SQLite, Tortoise returns decimals without trailing zeros, so forms and history show `19.5` for a
+  stored `19.50`, and history can show exponent form such as `1E+1` for `10.00`. On PostgreSQL,
+  Tortoise passes the database's decimal through unchanged, with its stored scale.
+- Dates and times are shown in UTC, in history and in forms.
+- Nothing deletes history except `purge-history`.
+
+## Development
+
+Install the development environment (Poetry creates `.venv` inside the project) and run the tests on
+an in-memory SQLite database:
+
+```bash
+poetry install
+.venv/bin/python -m pytest -q
+```
+
+To run them on PostgreSQL, point `DEVADMIN_TEST_DB_URL` at an empty database used only for tests. The
+fixtures create and drop their tables in it, and tests marked `postgres`, which are skipped otherwise,
+run as well:
+
+```bash
+DEVADMIN_TEST_DB_URL="postgres://<user>@localhost:5432/devadmin_test" .venv/bin/python -m pytest -q
+```
+
+`tests/app/server.py` is a demo host with seeded data. It creates a fresh SQLite file in the system
+temporary directory at every start and removes it on exit:
+
+```bash
+.venv/bin/python -m uvicorn tests.app.server:app --reload
+```
+
+Open `http://127.0.0.1:8000/dev-admin/` and log in as `root@b.uz` with password `pw`. `user@b.uz` with
+the same password has no access.

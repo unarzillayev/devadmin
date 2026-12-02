@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% macro group_list(groups) -%}
+{% for group in groups %}
+<div class="related-group">
+  <h3>{{ group.label }} ({{ group.total }})</h3>
+  <ul>
+    {% for row in group.rows %}<li>{% if row.link %}<a href="{{ row.link }}">{{ row.text }}</a>{% else %}{{ row.text }}{% endif %}{% if row.note %} <span class="muted">({{ row.note }})</span>{% endif %}</li>
+    {% endfor %}
+    {% if group.more %}<li class="muted">and {{ group.more }} more</li>{% endif %}
+  </ul>
+</div>
+{% endfor %}
+{%- endmacro %}
+{% macro link_list() -%}
+{% if links %}<section class="related"><h2>Many-to-many links</h2>
+<ul>
+  {% for line in links %}<li>{{ line }}</li>
+  {% endfor %}
+</ul>
+<p class="muted">Links are not recorded in the history.</p></section>{% endif %}
+{%- endmacro %}
+{% block title %}{{ heading }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> {% if object_link %}<a href="{{ object_link }}">{{ object_repr }}</a> <span aria-hidden="true">›</span> {% endif %}<span>Delete</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ heading }}</h1>
+</div>
+{% if state == "confirm" %}
+<p>Are you sure you want to delete {{ subject }}?</p>
+{% if custom_delete %}<p class="notice">This model uses a custom delete routine. The list below shows what a plain delete would do; the actual effect may differ.</p>{% endif %}
+{% if selection %}<section class="related"><h2>Selected</h2>{{ group_list([selection]) }}</section>{% endif %}
+{% if cascaded %}<section class="related"><h2>These related rows will be deleted</h2>{{ group_list(cascaded) }}</section>{% endif %}
+{% if nulled %}<section class="related"><h2>These related rows will be unlinked</h2>{{ group_list(nulled) }}</section>{% endif %}
+{% if blocking %}<section class="related"><h2>These rows refer to it and would prevent a plain delete</h2>{{ group_list(blocking) }}</section>{% endif %}
+{{ link_list() }}
+{% if not cascaded and not nulled and not links %}<p class="muted">No other rows are affected.</p>{% endif %}
+<form class="delete-form" method="post" action="{{ action }}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  {% for name, value in hidden %}<input type="hidden" name="{{ name }}" value="{{ value }}">
+  {% endfor %}
+  <button type="submit" class="button danger">Yes, delete</button>
+  <a class="button" href="{{ cancel }}">Cancel</a>
+</form>
+{% elif state == "blocked" %}
+<div class="form-errors" role="alert"><p>{{ subject_start }} cannot be deleted, because {% if blocking_at_least %}at least {% endif %}{{ blocking_total }} {{ "row refers" if blocking_total == 1 else "rows refer" }} to {{ "them" if plural_subject else "it" }}. Remove or change {{ "that row" if blocking_total == 1 else "those rows" }} first.</p></div>
+<section class="related">{{ group_list(blocking) }}</section>
+{{ link_list() }}
+<p><a class="button" href="{{ cancel }}">Back</a></p>
+{% elif state == "too_many" %}
+<div class="form-errors" role="alert"><p>Deleting {{ subject }} would affect more than {{ limit }} rows. A cleanup of this size belongs in a script, not in the panel.</p></div>
+<p>Rows found before counting stopped:</p>
+<ul>
+  {% for label, count in totals %}<li>{{ label }} ({{ count }})</li>
+  {% endfor %}
+</ul>
+<p><a class="button" href="{{ cancel }}">Back</a></p>
+{% else %}
+<div class="form-errors" role="alert"><p>{{ refusal }}</p></div>
+{{ link_list() }}
+<p><a class="button" href="{{ cancel }}">Back</a></p>
+{% endif %}
+{% endblock %}

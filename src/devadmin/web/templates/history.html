@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% import "_history.html" as history %}
+{% macro shown(value) -%}
+{%- if value.more -%}
+<span class="value">{{ value.head }}…</span><details class="value-more"><summary>show all</summary><span class="value">{{ value.full }}</span></details>
+{%- else -%}
+<span class="value">{{ value.full }}</span>
+{%- endif -%}
+{%- endmacro %}
+{% macro field_label(row) -%}
+{{ row.label }}{% if row.removed %} <span class="removed">(removed)</span>{% endif %}
+{%- endmacro %}
+{% block title %}History · {{ object_text }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> {% if object_link %}<a href="{{ object_link }}">{{ object_text }}</a>{% else %}<span>{{ object_text }}</span>{% endif %} <span aria-hidden="true">›</span> <span>History</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>History of {{ admin.label|lower }} {{ object_text }}</h1>
+</div>
+<p class="object-status">
+  <span class="muted">Key: {{ object_key }}.</span>
+  {% if object_state == "loaded" %}<a href="{{ object_link }}">Open this {{ admin.label|lower }}</a>{% elif object_state == "gone" %}This object no longer exists.{% else %}This object could not be loaded.{% endif %}
+</p>
+{% for entry in entries %}
+<article class="entry">
+  {{ history.entry_head(entry) }}
+  {% for change in entry.changes %}
+  {% if change.note %}<p class="entry-note">{{ change.note }}</p>{% endif %}
+  {% if change.rows %}
+  <div class="table-wrap">
+  {% if change.op == "delete" %}
+  <table class="diff snapshot">
+    <thead><tr><th scope="col">Field</th><th scope="col">Value before the delete</th></tr></thead>
+    <tbody>
+      {% for row in change.rows %}
+      <tr class="diff-row"><th scope="row">{{ field_label(row) }}</th>{% if row.sensitive %}<td class="sensitive">hidden</td>{% else %}<td>{{ shown(row.old) }}</td>{% endif %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <table class="diff">
+    <thead><tr><th scope="col">Field</th><th scope="col">Old</th><th scope="col">New</th></tr></thead>
+    <tbody>
+      {% for row in change.rows %}
+      <tr class="diff-row"><th scope="row">{{ field_label(row) }}</th>{% if row.sensitive %}<td class="sensitive" colspan="2">changed</td>{% else %}<td class="old">{{ shown(row.old) }}</td><td class="new">{{ shown(row.new) }}</td>{% endif %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  </div>
+  {% else %}
+  <p class="muted">No field values were recorded.</p>
+  {% endif %}
+  {% endfor %}
+</article>
+{% else %}
+<p class="muted">{{ "No history recorded." if page == 1 else "No entries on this page." }}</p>
+{% endfor %}
+{{ history.pages(page, prev_link, next_link) }}
+{% endblock %}

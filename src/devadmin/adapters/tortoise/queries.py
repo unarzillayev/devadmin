@@ -1,0 +1,330 @@
+from collections.abc import Mapping
+from decimal import DecimalException
+from typing import Any
+
+from pypika_tortoise import Table
+from pypika_tortoise.functions import Function
+from tortoise.exceptions import ValidationError
+from tortoise.expressions import Q, Subquery
+from tortoise.fields import DecimalField
+from tortoise.models import Model
+from tortoise.queryset import QuerySet
+from tortoise.signals import Signals
+
+from devadmin.adapters.base import Choice, FieldInfo, FieldType, Filter, Order, Query, RejectedValue
+from devadmin.adapters.tortoise.introspect import describe, field_type, parse_pk, repr_of
+
+_REJECTED_FILTER_VALUE = "a filter or search value is not acceptable for its field"
+
+_LOOKUP_SUFFIXES = {
+    "eq": "",
+    "iexact": "__iexact",
+    "istartswith": "__istartswith",
+    "icontains": "__icontains",
+    "isnull": "__isnull",
+    "in": "__in",
+}
+
+
+def _fields(model: type[Model]) -> dict[str, FieldInfo]:
+    return {info.name: info for info in describe(model)}
+
+
+def _resolve(model: type[Model], path: str) -> tuple[str, bool]:
+    segments = path.split("__")
+    current = model
+    parts = []
+    to_many = False
+    for index, segment in enumerate(segments):
+        info = _fields(current).get(segment)
+        if info is None:
+            raise ValueError(f"unknown field {segment!r} in path {path!r}")
+        field = current._meta.fields_map[segment]
+        last = index == len(segments) - 1
+        if info.type is FieldType.FK:
+            if last:
+                parts.append(field.source_field)
+            else:
+                parts.append(segment)
+                current = field.related_model
+        elif info.type is FieldType.M2M:
+            to_many = True
+            parts.append(segment)
+            current = field.related_model
+            if last:
+                parts.append(current._meta.pk_attr)
+        elif last:
+            parts.append(segment)
+        else:
+            raise ValueError(f"{segment!r} in path {path!r} is not a relation")
+    return "__".join(parts), to_many
+
+
+def _condition(model: type[Model], flt: Filter) -> tuple[Q, bool]:
+    if flt.op not in _LOOKUP_SUFFIXES:
+        raise ValueError(f"unknown filter op {flt.op!r}")
+    lookup, to_many = _resolve(model, flt.path)
+    return Q(**{lookup + _LOOKUP_SUFFIXES[flt.op]: flt.value}), to_many
+
+
+def _ordering(model: type[Model], order: Order) -> str:
+    lookup, to_many = _resolve(model, order.path)
+    if to_many:
+        raise ValueError(f"cannot order by {order.path!r}: it crosses a to-many relation")
+    return ("-" if order.descending else "") + lookup
+
+
+def _join(model: type[Model], path: str) -> str:
+    current = model
+    for segment in path.split("__"):
+        info = _fields(current).get(segment)
+        if info is None or info.type is not FieldType.FK:
+            raise ValueError(f"{segment!r} in join {path!r} is not a foreign key")
+        current = current._meta.fields_map[segment].related_model
+    return path
+
+
+def _filtered(model: type[Model], query: Query) -> QuerySet:
+    queryset = model.all()
+    to_many = False
+    for flt in query.filters:
+        condition, crosses = _condition(model, flt)
+        queryset = queryset.filter(condition)
+        to_many = to_many or crosses
+    for group in query.search:
+        if not group:
+            continue
+        conditions = []
+        for flt in group:
+            condition, crosses = _condition(model, flt)
+            conditions.append(condition)
+            to_many = to_many or crosses
+        queryset = queryset.filter(Q(*conditions, join_type="OR"))
+    if not to_many:
+        return queryset
+    key = model._meta.pk_attr
+    return model.filter(**{f"{key}__in": Subquery(queryset.values(key))})
+
+
+async def query(model: type[Model], query: Query, offset: int, limit: int) -> list[Any]:
+    try:
+        queryset = _filtered(model, query)
+        orderings = [_ordering(model, order) for order in query.ordering]
+        joins = [_join(model, path) for path in query.joins]
+        if orderings:
+            queryset = queryset.order_by(*orderings)
+        if joins:
+            queryset = queryset.select_related(*joins)
+        return await queryset.offset(offset).limit(limit)
+    except ValidationError:
+        raise RejectedValue(_REJECTED_FILTER_VALUE) from None
+
+
+async def count(model: type[Model], query: Query) -> int:
+    try:
+        return await _filtered(model, query).count()
+    except ValidationError:
+        raise RejectedValue(_REJECTED_FILTER_VALUE) from None
+
+
+async def estimate_count(model: type[Model]) -> int | None:
+    connection = model._meta.db
+    if connection.capabilities.dialect != "postgres":
+        return None
+    pg_class = Table("pg_class")
+    statement = (
+        connection.query_class.from_(pg_class)
+        .select(pg_class.reltuples)
+        .where(pg_class.relname == model._meta.db_table)
+    )
+    if model._meta.schema:
+        pg_namespace = Table("pg_namespace")
+        statement = (
+            statement.join(pg_namespace)
+            .on(pg_namespace.oid == pg_class.relnamespace)
+            .where(pg_namespace.nspname == model._meta.schema)
+        )
+    else:
+        statement = statement.where(Function("pg_table_is_visible", pg_class.oid))
+    rows = await connection.execute_query_dict(*statement.get_parameterized_sql())
+    if not rows or rows[0]["reltuples"] < 0:
+        return None
+    return int(rows[0]["reltuples"])
+
+
+async def get(model: type[Model], pk: Any) -> Any | None:
+    return await model.get_or_none(**{model._meta.pk_attr: pk})
+
+
+def _attributes(model: type[Model], data: dict[str, Any], allow_pk: bool) -> dict[str, tuple[str, Any]]:
+    fields = _fields(model)
+    attributes = {}
+    for name, value in data.items():
+        info = fields.get(name)
+        if info is None or not info.editable:
+            raise ValueError(f"{name!r} is not a writable field of {model.__name__}")
+        if info.pk and not allow_pk:
+            raise ValueError(f"the primary key {name!r} of {model.__name__} cannot be changed")
+        attribute = model._meta.fields_map[name].source_field if info.type is FieldType.FK else name
+        attributes[name] = (attribute, value)
+    for name, (_, value) in attributes.items():
+        if value is None and not fields[name].nullable:
+            raise RejectedValue(f"{fields[name].label} is required")
+    return attributes
+
+
+def _json_names(model: type[Model]) -> set[str]:
+    return {name for name, field in model._meta.fields_map.items() if field_type(field) is FieldType.JSON}
+
+
+def _json_texts(obj: Model, names: set[str]) -> dict[str, tuple[str, str]]:
+    texts = {}
+    for name in names:
+        value = getattr(obj, name, None)
+        if isinstance(value, str):
+            texts[name] = (obj._meta.fields_map[name].encoder(value), value)
+    return texts
+
+
+def _saves_other_columns(model: type[Model]) -> bool:
+    for klass in model.__mro__:
+        if klass is Model:
+            break
+        if "save" in vars(klass):
+            return True
+    listeners = getattr(model, "_listeners", None)
+    if not isinstance(listeners, Mapping):
+        return True
+    pre_save = listeners.get(Signals.pre_save, {})
+    if not isinstance(pre_save, Mapping):
+        return True
+    return bool(pre_save.get(model))
+
+
+def _auto_now_names(model: type[Model]) -> list[str]:
+    return [name for name, field in model._meta.fields_map.items() if getattr(field, "auto_now", False)]
+
+
+def _out_of_range(model: type[Model], values: Mapping[str, Any]) -> str | None:
+    for name, value in values.items():
+        field = model._meta.fields_map.get(name)
+        if not isinstance(field, DecimalField) or value is None:
+            continue
+        try:
+            field.to_python_value(value)
+        except DecimalException:
+            labels = {info.name: info.label for info in describe(model)}
+            return f"{labels.get(name, name)} is out of range"
+    return None
+
+
+def _check_numbers(model: type[Model], values: Mapping[str, Any]) -> None:
+    message = _out_of_range(model, values)
+    if message is not None:
+        raise RejectedValue(message)
+
+
+async def _save(obj: Model, texts: dict[str, tuple[str, str]], update_fields: list[str] | None = None) -> None:
+    for name, (text, _) in texts.items():
+        setattr(obj, name, text)
+    try:
+        if update_fields is None:
+            await obj.save()
+        else:
+            await obj.save(update_fields=update_fields)
+    finally:
+        for name, (_, value) in texts.items():
+            setattr(obj, name, value)
+
+
+async def create(model: type[Model], data: dict[str, Any]) -> Any:
+    attributes = _attributes(model, data, allow_pk=True)
+    json_names = _json_names(model)
+    strings = {name for name, (_, value) in attributes.items() if name in json_names and isinstance(value, str)}
+    written = {name: value for name, (_, value) in attributes.items()}
+    _check_numbers(model, written)
+    obj = model(**{attribute: value for name, (attribute, value) in attributes.items() if name not in strings})
+    for name in strings:
+        setattr(obj, name, attributes[name][1])
+    await _save(obj, _json_texts(obj, strings))
+    for name in json_names - attributes.keys():
+        value = getattr(obj, name, None)
+        if isinstance(value, str):
+            setattr(obj, name, obj._meta.fields_map[name].to_python_value(value))
+    return obj
+
+
+async def update(obj: Model, data: dict[str, Any]) -> Any:
+    if not data:
+        return obj
+    model = type(obj)
+    attributes = _attributes(model, data, allow_pk=False)
+    values = {name: value for name, (_, value) in attributes.items()}
+    _check_numbers(model, values)
+    relations = obj._meta.fk_fields | obj._meta.o2o_fields
+    for name, (attribute, value) in attributes.items():
+        setattr(obj, attribute, value)
+        if name in relations and hasattr(obj, f"_{name}"):
+            delattr(obj, f"_{name}")
+    if _saves_other_columns(model):
+        await _save(obj, _json_texts(obj, _json_names(model)))
+        return obj
+    written = [attribute for attribute, _ in attributes.values()]
+    update_fields = list(dict.fromkeys([*written, *_auto_now_names(model)]))
+    await _save(obj, _json_texts(obj, _json_names(model) & attributes.keys()), update_fields)
+    return obj
+
+
+async def delete(obj: Model) -> None:
+    await obj.delete()
+
+
+def _fk_field(model: type[Model], name: str) -> Any:
+    info = _fields(model).get(name)
+    if info is None or info.type is not FieldType.FK:
+        raise ValueError(f"{name!r} is not a foreign key of {model.__name__}")
+    return model._meta.fields_map[name]
+
+
+async def related_choices(model: type[Model], field: str, term: str, limit: int) -> list[Choice]:
+    relation = _fk_field(model, field)
+    target = relation.related_model
+    key = target._meta.pk_attr
+    queryset = target.all()
+    if term:
+        conditions = [
+            Q(**{f"{info.name}__istartswith": term})
+            for info in describe(target)
+            if info.type is FieldType.STR and info.unique
+        ]
+        try:
+            conditions.append(Q(**{key: parse_pk(target, term)}))
+        except ValueError:
+            pass
+        if not conditions:
+            return []
+        queryset = queryset.filter(Q(*conditions, join_type="OR"))
+    rows = await queryset.order_by(key).limit(limit)
+    return [Choice(pk=getattr(row, relation.to_field), label=repr_of(row)) for row in rows]
+
+
+async def fk_reprs(obj: Model) -> dict[str, str]:
+    model = type(obj)
+    wanted: dict[type[Model], dict[str, dict[Any, list[str]]]] = {}
+    for info in describe(model):
+        if info.type is not FieldType.FK:
+            continue
+        relation = model._meta.fields_map[info.name]
+        value = getattr(obj, relation.source_field)
+        if value is None:
+            continue
+        by_key = wanted.setdefault(relation.related_model, {})
+        by_key.setdefault(relation.to_field, {}).setdefault(value, []).append(info.name)
+    reprs = {}
+    for target, by_key in wanted.items():
+        condition = Q(*[Q(**{f"{key}__in": list(values)}) for key, values in by_key.items()], join_type="OR")
+        for row in await target.filter(condition):
+            for key, values in by_key.items():
+                for name in values.get(getattr(row, key), []):
+                    reprs[name] = repr_of(row)
+    return reprs

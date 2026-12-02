@@ -1,0 +1,8 @@
+<nav class="pagination" aria-label="Pages">
+  {% if page.page > 1 %}<a href="{{ links.page(page.page - 1) }}" rel="prev">‹ prev</a>{% else %}<span class="disabled">‹ prev</span>{% endif %}
+  {% for number in page_numbers %}
+  {% if number is none %}<span class="gap">…</span>{% elif number == page.page %}<span class="current" aria-current="page">{{ number }}</span>{% else %}<a href="{{ links.page(number) }}">{{ number }}</a>{% endif %}
+  {% endfor %}
+  {% if page.has_next %}<a href="{{ links.page(page.page + 1) }}" rel="next">next ›</a>{% else %}<span class="disabled">next ›</span>{% endif %}
+  <span class="count">{{ row_count }}</span>
+</nav>

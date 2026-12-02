@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% set heading = ("Add " if is_new else ("View " if view_only else "Change ")) ~ admin.label|lower %}
+{% block title %}{{ heading if is_new else object_repr }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> <span>{{ "Add" if is_new else object_repr }}</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ heading }}{% if admin.read_only %} <span class="badge">(read-only)</span>{% endif %}</h1>
+  {% if not is_new %}
+  <div class="object-links">
+    <a href="{{ history_link }}">History</a>
+    {% if delete_link %}<a class="danger" href="{{ delete_link }}">Delete</a>{% endif %}
+  </div>
+  {% endif %}
+</div>
+{% if not is_new %}<p class="object-repr">{{ object_repr }}</p>{% endif %}
+{% if form_error %}<div class="form-errors" role="alert"><p>{{ form_error }}</p></div>{% endif %}
+{% if view_only %}<div class="form view-only">{% else %}<form class="form" method="post" action="{{ action }}">
+<input type="hidden" name="_csrf" value="{{ csrf }}">{% endif %}
+{% for group in form_groups %}
+{% if group.collapsed %}<details class="group"{% if group.open %} open{% endif %}><summary>{{ group.title or "More" }}</summary>{% endif %}
+<fieldset class="group-fields"{% if view_only %} disabled{% endif %}>
+{% if group.title and not group.collapsed %}<legend>{{ group.title }}</legend>{% endif %}
+{% for field in group.fields %}{% include "_field.html" %}{% endfor %}
+</fieldset>
+{% if group.collapsed %}</details>{% endif %}
+{% endfor %}
+{% if view_only %}</div>{% else %}
+<div class="submit-row">
+  <button type="submit" class="button primary">Save</button>
+  <button type="submit" class="button" name="_continue" value="1">Save and continue editing</button>
+  {% if is_new %}<button type="submit" class="button" name="_addanother" value="1">Save and add another</button>{% endif %}
+</div>
+</form>{% endif %}
+{% endblock %}

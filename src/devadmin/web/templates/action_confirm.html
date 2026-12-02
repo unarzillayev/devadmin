@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}{{ description }}{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>{{ admin.group }}</span> <span aria-hidden="true">›</span> <a href="{{ url('m', key, '') }}">{{ admin.label_plural }}</a> <span aria-hidden="true">›</span> <span>{{ description }}</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ description }}</h1>
+</div>
+<p>Run "{{ description }}" on {{ subject }}?</p>
+<section class="related">
+  <div class="related-group">
+    <h3>{{ selection.label }} ({{ selection.total }})</h3>
+    <ul>
+      {% for row in selection.rows %}<li><a href="{{ row.link }}">{{ row.text }}</a></li>
+      {% endfor %}
+      {% if selection.more %}<li class="muted">and {{ selection.more }} more</li>{% endif %}
+    </ul>
+  </div>
+</section>
+<form class="delete-form" method="post" action="{{ action }}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  {% for name, value in hidden %}<input type="hidden" name="{{ name }}" value="{{ value }}">
+  {% endfor %}
+  <button type="submit" class="button primary">Yes, run it</button>
+  <a class="button" href="{{ cancel }}">Cancel</a>
+</form>
+{% endblock %}

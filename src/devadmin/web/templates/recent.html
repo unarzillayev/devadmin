@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% import "_history.html" as history %}
+{% block title %}Recent actions{% endblock %}
+{% block breadcrumbs %}<a href="{{ url() }}">Home</a> <span aria-hidden="true">›</span> <span>Recent actions</span>{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Recent actions</h1>
+</div>
+{% for entry in entries %}
+<article class="entry">
+  {{ history.entry_head(entry) }}
+  {% if entry.lines %}
+  <ul class="change-lines">
+    {% for line in entry.lines %}
+    <li class="change-line"><span class="op">{{ line.op }}</span> <span class="model">{{ line.model }}</span> {% if line.link %}<a href="{{ line.link }}">{{ line.text }}</a>{% else %}<span class="object-key">{{ line.text }}</span>{% endif %}</li>
+    {% endfor %}
+    {% if entry.more %}<li class="change-more">and {{ entry.more }} more</li>{% endif %}
+  </ul>
+  {% endif %}
+</article>
+{% else %}
+<p class="muted">{{ "No actions recorded." if page == 1 else "No actions on this page." }}</p>
+{% endfor %}
+{{ history.pages(page, prev_link, next_link) }}
+{% endblock %}

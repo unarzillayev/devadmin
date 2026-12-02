@@ -1,0 +1,1164 @@
+import asyncio
+import re
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from html import unescape
+from html.parser import HTMLParser
+from urllib.parse import quote, urlsplit
+
+import pytest
+from starlette.exceptions import HTTPException
+from tortoise import connections
+from tortoise.backends.base.client import BaseDBAsyncClient, TransactionalDBClient
+from tortoise.exceptions import IntegrityError, OperationalError
+
+from devadmin import ModelAdmin
+from tests.app.admin import BookAdmin
+from tests.app.kinds import CharKey, Gadget, SmallKey, Sticker
+from tests.app.models import Account, Author, Book, Publisher, Review
+from tests.conftest import csrf_of, form_of, post_form
+
+BOOK = "/dev-admin/m/models.Book"
+SECURITY_HEADERS = {
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+    "content-security-policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+}
+_WRITES = re.compile(r"\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
+_SERVICE_CALLS: list[tuple[str, bool]] = []
+_COLUMNS = {"author": "author_id", "publisher": "publisher_id"}
+
+
+def _in_transaction() -> bool:
+    return isinstance(connections.get("default"), TransactionalDBClient)
+
+
+async def _service_write(obj, data, is_new):
+    values = {_COLUMNS.get(name, name): value for name, value in data.items()}
+    if is_new:
+        return await Book.create(**values)
+    await Book.filter(id=obj.id).update(**values)
+    return obj
+
+
+class ServiceBackedBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        assert not _in_transaction()
+        _SERVICE_CALLS.append(("service", is_new))
+        return await _service_write(obj, data, is_new)
+
+
+class TransactionalBookAdmin(BookAdmin):
+    transactional = True
+
+    async def save_model(self, request, obj, data, is_new):
+        assert _in_transaction()
+        _SERVICE_CALLS.append(("transactional", is_new))
+        return await _service_write(obj, data, is_new)
+
+
+class FailingServiceBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        raise RuntimeError("payment <gateway> is down\nTraceback detail that must not be shown")
+
+
+class NoneReturningBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        await _service_write(obj, data, is_new)
+        return None
+
+
+class _FormReader(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.fields: dict[str, str] = {}
+        self.disabled: list[str] = []
+        self.inside = False
+        self.textarea: str | None = None
+        self.select: str | None = None
+        self.select_first: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "form" and values.get("method") == "post" and "logout" not in (values.get("class") or ""):
+            self.inside = True
+            return
+        if not self.inside:
+            return
+        name = values.get("name")
+        if "disabled" in values and tag in ("input", "select", "textarea", "button"):
+            self.disabled.append(name or tag)
+        if tag == "input" and name:
+            kind = values.get("type", "text")
+            if kind == "checkbox":
+                if "checked" in values:
+                    self.fields[name] = values.get("value") or "on"
+            elif kind not in ("submit", "button"):
+                self.fields[name] = values.get("value") or ""
+        elif tag == "textarea" and name:
+            self.textarea = name
+            self.fields[name] = ""
+        elif tag == "select" and name:
+            self.select, self.select_first = name, None
+        elif tag == "option" and self.select is not None:
+            value = values.get("value") or ""
+            if self.select_first is None:
+                self.select_first = value
+                self.fields.setdefault(self.select, value)
+            if "selected" in values:
+                self.fields[self.select] = value
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.inside = False
+        elif tag == "textarea" and self.textarea is not None:
+            text = self.fields[self.textarea]
+            self.fields[self.textarea] = text[1:] if text.startswith("\n") else text
+            self.textarea = None
+        elif tag == "select":
+            self.select = None
+
+    def handle_data(self, data):
+        if self.textarea is not None:
+            self.fields[self.textarea] += data
+
+
+def rendered_form(page) -> dict[str, str]:
+    reader = _FormReader()
+    reader.feed(page.text)
+    assert not reader.disabled, reader.disabled
+    reader.fields.pop("_csrf", None)
+    return reader.fields
+
+
+async def _history(adapter, key, pk):
+    return await adapter.history.object_history(key, str(pk), 0, 10)
+
+
+def _location(response) -> str:
+    return response.headers["location"]
+
+
+# The brief's tests
+
+
+async def test_change_writes_data_and_history_together(logged_in, book, adapter):
+    response = await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 303
+    assert (await Book.get(id=book.id)).title == "New"
+    entry = (await adapter.history.object_history("models.Book", str(book.id), 0, 10))[0]
+    assert entry.kind == "update" and entry.source == "panel" and entry.actor_repr == "root@b.uz"
+    assert entry.changes[0].changes == {"title": {"old": "Old", "new": "New"}}
+
+
+async def test_saving_without_changes_writes_no_history(logged_in, book, adapter):
+    await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/", form_of(book))
+    assert await adapter.history.object_history("models.Book", str(book.id), 0, 10) == []
+
+
+async def test_add_records_a_create(logged_in, author, adapter):
+    response = await post_form(logged_in, "/dev-admin/m/models.Book/add", {"title": "T", "isbn": "7", "price": "1", "status": "draft", "author": str(author.id)})
+    book = await Book.get(isbn="7")
+    entry = (await adapter.history.object_history("models.Book", str(book.id), 0, 10))[0]
+    assert entry.kind == "create" and entry.changes[0].changes["title"] == {"old": None, "new": "T"}
+
+
+async def test_integrity_error_changes_nothing(logged_in, book, other_book, adapter):
+    response = await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/", {**form_of(book), "isbn": other_book.isbn})
+    assert response.status_code == 400 and "The database rejected this change" in response.text
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_invalid_input_rerenders_with_the_typed_text(logged_in, book):
+    response = await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/", {**form_of(book), "price": "abc"})
+    assert response.status_code == 400 and "Enter a number." in response.text and 'value="abc"' in response.text
+
+
+@pytest.mark.parametrize("pk", ["abc", "999999", "1%2F2"])
+async def test_bad_pk_is_404_on_get_and_post(logged_in, pk):
+    assert (await logged_in.get(f"/dev-admin/m/models.Book/{pk}/")).status_code == 404
+    assert (await post_form(logged_in, f"/dev-admin/m/models.Book/{pk}/", {"title": "x"})).status_code == 404
+
+
+async def test_read_only_model_renders_view_only_and_rejects_post(make_logged_in, review):
+    client = make_logged_in(read_only_models=["models.Review"])
+    page = await client.get(f"/dev-admin/m/models.Review/{review.id}/")
+    assert "Save" not in page.text and "disabled" in page.text
+    assert (await post_form(client, f"/dev-admin/m/models.Review/{review.id}/", {"body": "x"})).status_code == 403
+
+
+async def test_sensitive_fields_never_reach_the_page(logged_in, superuser):
+    page = await logged_in.get(f"/dev-admin/m/models.Account/{superuser.id}/")
+    assert superuser.password_hash not in page.text and "password_hash" not in page.text
+
+
+async def test_service_backed_save_is_not_wrapped(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": ServiceBackedBookAdmin})
+    await post_form(client, f"/dev-admin/m/models.Book/{book.id}/", {**form_of(book), "title": "Svc"})
+    assert (await adapter.history.object_history("models.Book", str(book.id), 0, 10))[0].changes[0].changes["title"]["new"] == "Svc"
+
+
+async def test_autocomplete(logged_in, many_authors):
+    response = await logged_in.get("/dev-admin/m/models.Book/autocomplete?field=author&q=")
+    assert len(response.json()["results"]) == 20
+    assert (await logged_in.get("/dev-admin/m/models.Book/autocomplete?field=title&q=")).status_code == 404
+
+
+# The write path
+
+
+@pytest.fixture
+def statements(monkeypatch):
+    seen: list[str] = []
+
+    def spy(method):
+        async def recorded(self, query, *args, **kwargs):
+            seen.append(query)
+            return await method(self, query, *args, **kwargs)
+
+        return recorded
+
+    classes = [BaseDBAsyncClient]
+    index = 0
+    while index < len(classes):
+        classes.extend(sub for sub in classes[index].__subclasses__() if sub not in classes)
+        index += 1
+    for cls in classes:
+        for name in ("execute_insert", "execute_many", "execute_query", "execute_query_dict", "execute_script"):
+            if name in vars(cls):
+                monkeypatch.setattr(cls, name, spy(vars(cls)[name]))
+    return seen
+
+
+async def _broken_history(action, changes):
+    raise RuntimeError("history store is down")
+
+
+async def test_failing_history_insert_on_a_change_is_a_500_and_rolls_the_data_back(
+    logged_in, book, adapter, monkeypatch, caplog
+):
+    monkeypatch.setattr(adapter.history, "insert", _broken_history)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 500 and "history store is down" not in response.text
+    assert (await Book.get(id=book.id)).title == "Old"
+    monkeypatch.undo()
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_failing_history_insert_on_a_create_rolls_the_new_row_back(
+    logged_in, author, adapter, monkeypatch, caplog
+):
+    monkeypatch.setattr(adapter.history, "insert", _broken_history)
+    data = {"title": "T", "isbn": "7", "price": "1", "status": "draft", "author": str(author.id)}
+    response = await post_form(logged_in, f"{BOOK}/add", data)
+    assert response.status_code == 500
+    assert await Book.all().count() == 0
+    monkeypatch.undo()
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_rejected_update_leaves_no_history_and_shows_only_the_first_line(
+    logged_in, book, adapter, monkeypatch, caplog
+):
+    async def broken(obj, data):
+        raise IntegrityError("value <out> of range for type integer\nDETAIL: secret internals")
+
+    monkeypatch.setattr(adapter, "update", broken)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Typed <title>"})
+    assert response.status_code == 400
+    assert "The database rejected this change: value &lt;out&gt; of range for type integer" in response.text
+    assert "secret internals" not in response.text and "value <out>" not in response.text
+    assert 'value="Typed &lt;title&gt;"' in response.text
+    assert await adapter.history.recent(0, 10) == []
+    assert any("rejected a change to models.Book" in record.getMessage() for record in caplog.records)
+
+
+async def test_long_database_message_is_truncated(logged_in, book, adapter, monkeypatch, caplog):
+    async def broken(obj, data):
+        raise IntegrityError("x" * 500)
+
+    monkeypatch.setattr(adapter, "update", broken)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 400
+    assert "x" * 200 in response.text and "x" * 201 not in response.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KeyError("bug"), AttributeError("a bug"), RuntimeError("a bug"), OperationalError("database is locked")],
+)
+async def test_errors_that_are_not_write_errors_are_a_500(logged_in, book, adapter, monkeypatch, caplog, error):
+    update = adapter.update
+
+    async def broken(obj, data):
+        await update(obj, data)
+        raise error
+
+    monkeypatch.setattr(adapter, "update", broken)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 500
+    assert "rejected" not in response.text and "bug" not in response.text and "locked" not in response.text
+    assert (await Book.get(id=book.id)).title == "Old"
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_not_null_violations_are_rejected(logged_in, book, author, adapter, monkeypatch, caplog):
+    update, create = adapter.update, adapter.create
+
+    async def nulling_update(obj, data):
+        return await update(obj, {**data, "title": None})
+
+    async def nulling_create(model, data):
+        return await create(model, {**data, "title": None})
+
+    monkeypatch.setattr(adapter, "update", nulling_update)
+    monkeypatch.setattr(adapter, "create", nulling_create)
+    changed = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "isbn": "new"})
+    assert changed.status_code == 400 and "The database rejected this change:" in changed.text
+    data = {"title": "T", "isbn": "7", "price": "1", "status": "draft", "author": str(author.id)}
+    added = await post_form(logged_in, f"{BOOK}/add", data)
+    assert added.status_code == 400 and "The database rejected this change:" in added.text
+    stored = await Book.all()
+    assert [(item.title, item.isbn) for item in stored] == [("Old", "1")]
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_untouched_save_writes_nothing(logged_in, book, adapter, statements):
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    statements.clear()
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", rendered_form(page))
+    assert response.status_code == 303
+    assert not [sql for sql in statements if _WRITES.match(sql)]
+    assert await adapter.history.recent(0, 10) == []
+    listing = await logged_in.get(_location(response))
+    assert 'Book "Old" was not changed.' in unescape(listing.text)
+
+
+async def test_changing_one_field_writes_only_that_field(logged_in, book, adapter, monkeypatch):
+    received = []
+    update = adapter.update
+
+    async def spy(obj, data):
+        received.append(dict(data))
+        return await update(obj, data)
+
+    monkeypatch.setattr(adapter, "update", spy)
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    await post_form(logged_in, f"{BOOK}/{book.id}/", {**rendered_form(page), "price": "3.50"})
+    assert received == [{"price": Decimal("3.50")}]
+    entry = (await _history(adapter, "models.Book", book.id))[0]
+    assert len(entry.changes) == 1 and list(entry.changes[0].changes) == ["price"]
+
+
+async def test_concurrent_change_between_get_and_post_is_overwritten_by_the_form(logged_in, book, adapter):
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    await Book.filter(id=book.id).update(isbn="changed-elsewhere")
+    await post_form(logged_in, f"{BOOK}/{book.id}/", {**rendered_form(page), "title": "Mine"})
+    stored = await Book.get(id=book.id)
+    assert (stored.title, stored.isbn) == ("Mine", "1")
+    changes = (await _history(adapter, "models.Book", book.id))[0].changes[0].changes
+    assert changes["isbn"] == {"old": "changed-elsewhere", "new": "1"}
+
+
+async def test_concurrent_change_during_the_save_survives(logged_in, book, adapter, monkeypatch):
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    atomic = adapter.atomic
+
+    @asynccontextmanager
+    async def racing():
+        await Book.filter(id=book.id).update(isbn="changed-elsewhere")
+        async with atomic() as connection:
+            yield connection
+
+    monkeypatch.setattr(adapter, "atomic", racing)
+    await post_form(logged_in, f"{BOOK}/{book.id}/", {**rendered_form(page), "title": "Mine"})
+    stored = await Book.get(id=book.id)
+    assert (stored.title, stored.isbn) == ("Mine", "changed-elsewhere")
+    assert (await _history(adapter, "models.Book", book.id))[0].changes[0].changes == {
+        "title": {"old": "Old", "new": "Mine"}
+    }
+
+
+async def test_row_deleted_between_get_and_post_is_404(logged_in, book, adapter):
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    await Book.filter(id=book.id).delete()
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**rendered_form(page), "title": "Mine"})
+    assert response.status_code == 404
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_row_deleted_during_the_save_is_404_and_records_nothing(logged_in, book, adapter, monkeypatch):
+    atomic = adapter.atomic
+
+    @asynccontextmanager
+    async def racing():
+        await Book.filter(id=book.id).delete()
+        async with atomic() as connection:
+            yield connection
+
+    monkeypatch.setattr(adapter, "atomic", racing)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Mine"})
+    assert response.status_code == 404
+    assert await adapter.history.recent(0, 10) == [] and await Book.all().count() == 0
+
+
+async def test_add_page_prefills_defaults_and_creates_as_rendered(logged_in, adapter):
+    page = await logged_in.get("/dev-admin/m/models.Account/add")
+    assert page.status_code == 200
+    form = rendered_form(page)
+    assert form["is_active"] == "on" and "is_superuser" not in form
+    response = await post_form(logged_in, "/dev-admin/m/models.Account/add", {**form, "email": "new@b.uz"})
+    assert response.status_code == 303 and _location(response) == "/dev-admin/m/models.Account/"
+    created = await Account.get(email="new@b.uz")
+    assert created.is_active is True and created.is_superuser is False and created.password_hash is None
+    entry = (await _history(adapter, "models.Account", created.id))[0]
+    assert entry.kind == "create" and entry.source == "panel"
+
+
+async def test_save_buttons_choose_the_redirect(logged_in, author, book):
+    data = {"title": "T", "isbn": "71", "price": "1", "status": "draft", "author": str(author.id)}
+    another = await post_form(logged_in, f"{BOOK}/add", {**data, "_addanother": "1"})
+    assert _location(another) == f"{BOOK}/add"
+    carry_on = await post_form(logged_in, f"{BOOK}/add", {**data, "isbn": "72", "_continue": "1"})
+    created = await Book.get(isbn="72")
+    assert _location(carry_on) == f"{BOOK}/{created.id}/"
+    changed = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "X", "_continue": "1"})
+    assert _location(changed) == f"{BOOK}/{book.id}/"
+    untouched = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(await Book.get(id=book.id)), "_continue": "1"})
+    assert _location(untouched) == f"{BOOK}/{book.id}/"
+    plain = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Y", "_addanother": "1"})
+    assert _location(plain) == f"{BOOK}/"
+
+
+async def test_flash_is_shown_once_escaped_and_truncated(logged_in, book):
+    title = "<b>bold</b> " + "y" * 200
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "title": title})
+    cookie = next(value for value in response.headers.get_list("set-cookie") if value.startswith("devadmin_flash="))
+    assert "HttpOnly" in cookie and "SameSite=strict" in cookie and "Path=/dev-admin" in cookie
+    assert "Max-Age=120" in cookie and "Secure" not in cookie
+    first = await logged_in.get(_location(response))
+    expected = f'Book "{title[:99]}…" was changed.'
+    assert f'<p class="flash" role="status">{expected.replace("<", "&lt;").replace(">", "&gt;").replace(chr(34), "&#34;")}</p>' in first.text
+    assert "<b>bold</b>" not in first.text
+    second = await logged_in.get(_location(response))
+    assert 'class="flash"' not in second.text
+
+
+async def test_forged_flash_cookie_is_ignored(logged_in, book):
+    logged_in.cookies.set("devadmin_flash", "forged.value", domain="testserver.local", path="/dev-admin")
+    page = await logged_in.get(f"{BOOK}/")
+    assert page.status_code == 200 and 'class="flash"' not in page.text
+
+
+# Keys and routing
+
+SPECIAL_KEY = "a/b c%?#é"
+CHARKEY = "/dev-admin/m/kinds.CharKey"
+
+
+async def test_special_character_key_end_to_end(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in()
+    created = await post_form(client, f"{CHARKEY}/add", {"code": SPECIAL_KEY, "_continue": "1"})
+    encoded = quote(SPECIAL_KEY, safe="")
+    assert created.status_code == 303 and _location(created) == f"{CHARKEY}/{encoded}/"
+    listing = await client.get(f"{CHARKEY}/")
+    assert f'href="{CHARKEY}/{encoded}/"' in listing.text
+    page = await client.get(_location(created))
+    assert page.status_code == 200 and SPECIAL_KEY in unescape(page.text)
+    assert f'href="{CHARKEY}/{encoded}/history"' in page.text
+    assert f'href="{CHARKEY}/{encoded}/delete"' in page.text
+    assert f'action="{CHARKEY}/{encoded}/"' in page.text
+    untouched = await post_form(client, f"{CHARKEY}/{encoded}/", {**rendered_form(page), "_continue": "1"})
+    assert _location(untouched) == f"{CHARKEY}/{encoded}/"
+    entry = (await _history(adapter, "kinds.CharKey", SPECIAL_KEY))
+    assert [item.kind for item in entry] == ["create"]
+
+
+async def test_foreign_key_to_a_special_character_key(make_kinds_logged_in, adapter):
+    client = make_kinds_logged_in()
+    owner = await CharKey.create(code=SPECIAL_KEY)
+    gadget = await Gadget.create(code="g1")
+    path = f"/dev-admin/m/kinds.Gadget/{gadget.id}/"
+    page = await client.get(path)
+    response = await post_form(client, path, {**rendered_form(page), "owner": SPECIAL_KEY})
+    assert response.status_code == 303
+    assert (await Gadget.get(id=gadget.id)).owner_id == owner.code
+    entry = (await _history(adapter, "kinds.Gadget", gadget.id))[0]
+    assert set(entry.changes[0].changes) <= {"owner", "updated_at"} and "owner" in entry.changes[0].changes
+    choices = (await client.get("/dev-admin/m/kinds.Gadget/autocomplete?field=owner&q=")).json()["results"]
+    assert {"id": SPECIAL_KEY, "text": f"CharKey #{SPECIAL_KEY}"} in choices
+
+
+async def test_keys_named_like_the_literal_routes_are_reachable(make_kinds_logged_in):
+    client = make_kinds_logged_in()
+    await CharKey.create(code="add")
+    page = await client.get(f"{CHARKEY}/add/")
+    assert page.status_code == 200 and "Change char key" in page.text
+    assert '<p class="object-repr">CharKey #add</p>' in page.text
+    assert "Add char key" in (await client.get(f"{CHARKEY}/add")).text
+    assert (await post_form(client, f"{CHARKEY}/autocomplete", {})).status_code == 405
+    assert (await post_form(client, f"{CHARKEY}/autocomplete/", {})).status_code == 404
+
+
+@pytest.mark.parametrize("pk", ["%00", "-1", "1.0", "%201", "9" * 30, "1/2", "", "1/delete/x", "%E2%80%8B"])
+async def test_odd_keys_are_404_on_get_and_post(logged_in, book, pk):
+    path = f"{BOOK}/{pk}/"
+    assert (await logged_in.get(path)).status_code == 404
+    assert (await post_form(logged_in, path, {"title": "x"})).status_code == 404
+    assert (await Book.get(id=book.id)).title == "Old"
+
+
+@pytest.mark.parametrize("pk", ["%00", "x" * 11, "%ED%A0%80", "missing"])
+async def test_odd_character_keys_are_404(make_kinds_logged_in, pk):
+    client = make_kinds_logged_in()
+    assert (await client.get(f"{CHARKEY}/{pk}/")).status_code == 404
+    assert (await post_form(client, f"{CHARKEY}/{pk}/", {})).status_code == 404
+
+
+async def test_unknown_actions_and_methods(logged_in, book):
+    assert (await logged_in.get(f"{BOOK}/{book.id}/nope")).status_code == 404
+    assert (await logged_in.get(f"{BOOK}/{book.id}")).status_code == 404
+    assert (await post_form(logged_in, f"{BOOK}/autocomplete", {})).status_code == 405
+    assert (await logged_in.get("/dev-admin/m/models.Nope/1/")).status_code == 404
+    assert (await logged_in.get("/dev-admin/m/models.Nope/add")).status_code == 404
+
+
+# Permissions
+
+
+class ViewOnlyBookAdmin(BookAdmin):
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+class NoAddBookAdmin(BookAdmin):
+    def has_add_permission(self, request):
+        return False
+
+
+class LockedBookAdmin(BookAdmin):
+    def has_view_permission(self, request, obj=None):
+        return obj is None or obj.title != "Hidden"
+
+    def has_change_permission(self, request, obj=None):
+        return obj is None or obj.title not in ("Locked", "Hidden")
+
+    def has_delete_permission(self, request, obj=None):
+        return obj is None or obj.title != "Locked"
+
+
+def _posting_controls(page) -> list[str]:
+    reader = _FormReader()
+    reader.feed(page.text)
+    return [name for name in reader.fields if name != "_csrf"]
+
+
+async def test_view_only_permission_renders_no_inputs_and_rejects_post(make_logged_in, book):
+    client = make_logged_in(overrides={"models.Book": ViewOnlyBookAdmin})
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert page.status_code == 200 and "View book" in page.text and "Old" in page.text
+    assert _posting_controls(page) == [] and "Save" not in page.text
+    assert not re.search(r"<(input|select|textarea)\b(?![^>]*\btype=\"(hidden|search)\")", page.text)
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Hacked"})
+    assert response.status_code == 403
+    assert (await Book.get(id=book.id)).title == "Old"
+
+
+async def test_add_without_permission_is_404(make_logged_in, author):
+    client = make_logged_in(overrides={"models.Book": NoAddBookAdmin})
+    assert (await client.get(f"{BOOK}/add")).status_code == 404
+    data = {"title": "T", "isbn": "7", "price": "1", "status": "draft", "author": str(author.id)}
+    assert (await post_form(client, f"{BOOK}/add", data)).status_code == 404
+    assert await Book.all().count() == 0
+
+
+async def test_permissions_that_depend_on_the_object(make_logged_in, author, adapter):
+    client = make_logged_in(overrides={"models.Book": LockedBookAdmin})
+    locked = await Book.create(title="Locked", isbn="l", price=1, status="draft", author=author)
+    hidden = await Book.create(title="Hidden", isbn="h", price=1, status="draft", author=author)
+    free = await Book.create(title="Free", isbn="f", price=1, status="draft", author=author)
+    locked_page = await client.get(f"{BOOK}/{locked.id}/")
+    assert locked_page.status_code == 200 and _posting_controls(locked_page) == []
+    assert "/delete" not in locked_page.text and f"{BOOK}/{locked.id}/history" in locked_page.text
+    assert (await post_form(client, f"{BOOK}/{locked.id}/", {**form_of(locked), "title": "X"})).status_code == 403
+    assert (await client.get(f"{BOOK}/{hidden.id}/")).status_code == 404
+    assert (await post_form(client, f"{BOOK}/{hidden.id}/", {**form_of(hidden), "title": "X"})).status_code == 404
+    free_page = await client.get(f"{BOOK}/{free.id}/")
+    assert "title" in _posting_controls(free_page) and f"{BOOK}/{free.id}/delete" in free_page.text
+    assert (await post_form(client, f"{BOOK}/{free.id}/", {**form_of(free), "title": "X"})).status_code == 303
+    assert [book.title for book in await Book.all().order_by("id")] == ["Locked", "Hidden", "X"]
+    assert len(await adapter.history.recent(0, 10)) == 1
+
+
+# Hostile posts
+
+
+class GuardedBookAdmin(BookAdmin):
+    readonly_fields = ["isbn"]
+
+
+class NoBioAuthorAdmin(ModelAdmin):
+    exclude = ["bio"]
+
+
+async def test_fields_outside_the_editable_form_are_ignored(make_logged_in, book, author, superuser):
+    client = make_logged_in(overrides={"models.Book": GuardedBookAdmin, "models.Author": NoBioAuthorAdmin})
+    response = await post_form(
+        client, f"{BOOK}/{book.id}/", {**form_of(book), "id": "999", "isbn": "forged", "title": "Ok", "tags": "1"}
+    )
+    assert response.status_code == 303
+    stored = await Book.get(id=book.id)
+    assert (stored.id, stored.isbn, stored.title) == (book.id, "1", "Ok")
+    await post_form(client, f"/dev-admin/m/models.Author/{author.id}/", {"name": "Leo", "bio": "forged"})
+    assert (await Author.get(id=author.id)).bio == "Russian novelist"
+    await post_form(
+        client,
+        f"/dev-admin/m/models.Account/{superuser.id}/",
+        {**form_of(superuser), "password_hash": "hash:owned", "api_token": "t", "email": "root@b.uz"},
+    )
+    account = await Account.get(id=superuser.id)
+    assert (account.password_hash, account.api_token) == ("hash:pw", None)
+
+
+async def test_uploaded_file_named_like_a_field_is_a_field_error(logged_in, book, adapter):
+    response = await logged_in.post(
+        f"{BOOK}/{book.id}/",
+        data={**form_of(book), "_csrf": csrf_of(logged_in)},
+        files={"title": ("title.txt", b"New", "text/plain")},
+    )
+    assert response.status_code == 400 and "Enter a valid value." in response.text
+    assert (await Book.get(id=book.id)).title == "Old" and await adapter.history.recent(0, 10) == []
+
+
+# Database errors
+
+
+async def test_foreign_key_to_a_missing_row_is_rejected(logged_in, book, adapter, caplog):
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "author": "99999"})
+    assert response.status_code == 400 and "The database rejected this change" in response.text
+    assert 'value="99999"' in response.text
+    assert (await Book.get(id=book.id)).author_id == book.author_id
+    assert await adapter.history.recent(0, 10) == []
+
+
+@pytest.mark.parametrize("key", ["abc", "9" * 30, "1.5"])
+async def test_unreadable_foreign_key_is_not_a_valid_choice(logged_in, book, adapter, key):
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "author": key, "title": "New"})
+    assert response.status_code == 400 and "Not a valid choice." in response.text
+    assert f'value="{key}"' in response.text and 'value="New"' in response.text
+    assert (await Book.get(id=book.id)).title == "Old" and await adapter.history.recent(0, 10) == []
+
+
+async def test_unique_violation_on_add_creates_nothing(logged_in, book, adapter, caplog):
+    data = {"title": "Dup", "isbn": book.isbn, "price": "1", "status": "draft", "author": str(book.author_id)}
+    response = await post_form(logged_in, f"{BOOK}/add", data)
+    assert response.status_code == 400 and "The database rejected this change" in response.text
+    assert 'value="Dup"' in response.text
+    assert await Book.all().count() == 1 and await adapter.history.recent(0, 10) == []
+
+
+async def test_only_a_generated_key_cannot_be_created_silently(make_kinds_logged_in, adapter, caplog):
+    client = make_kinds_logged_in()
+    page = await client.get("/dev-admin/m/kinds.SmallKey/add")
+    response = await post_form(client, "/dev-admin/m/kinds.SmallKey/add", rendered_form(page))
+    assert response.status_code == 400 and "location" not in response.headers
+    assert "This model cannot be created from the panel." in response.text
+    assert await SmallKey.all().count() == 0 and await adapter.history.recent(0, 10) == []
+
+
+# save_model overrides
+
+
+async def test_service_backed_create_is_recorded_after_the_call(make_logged_in, author, adapter):
+    _SERVICE_CALLS.clear()
+    client = make_logged_in(overrides={"models.Book": ServiceBackedBookAdmin})
+    data = {"title": "Svc", "isbn": "s1", "price": "1", "status": "draft", "author": str(author.id)}
+    response = await post_form(client, f"{BOOK}/add", {**data, "_continue": "1"})
+    created = await Book.get(isbn="s1")
+    assert _SERVICE_CALLS == [("service", True)] and _location(response) == f"{BOOK}/{created.id}/"
+    entry = (await _history(adapter, "models.Book", created.id))[0]
+    assert entry.kind == "create" and entry.changes[0].changes["title"] == {"old": None, "new": "Svc"}
+
+
+async def test_service_save_raising_shows_the_error_and_records_nothing(make_logged_in, book, adapter, caplog):
+    client = make_logged_in(overrides={"models.Book": FailingServiceBookAdmin})
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 400
+    assert "Saving failed: payment &lt;gateway&gt; is down" in response.text
+    assert "Traceback detail" not in response.text and 'value="New"' in response.text
+    assert await adapter.history.recent(0, 10) == []
+    assert any(record.exc_info and "payment" in str(record.exc_info[1]) for record in caplog.records)
+
+
+async def test_transactional_save_model_is_wrapped_with_its_history(make_logged_in, book, adapter, monkeypatch, caplog):
+    _SERVICE_CALLS.clear()
+    client = make_logged_in(overrides={"models.Book": TransactionalBookAdmin})
+    await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Tx"})
+    assert _SERVICE_CALLS == [("transactional", False)]
+    assert (await _history(adapter, "models.Book", book.id))[0].changes[0].changes == {"title": {"old": "Old", "new": "Tx"}}
+
+    async def broken(action, changes):
+        raise RuntimeError("history store is down")
+
+    monkeypatch.setattr(adapter.history, "insert", broken)
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(await Book.get(id=book.id)), "title": "Lost"})
+    assert response.status_code == 500 and (await Book.get(id=book.id)).title == "Tx"
+
+
+async def test_service_create_returning_none_records_nothing(make_logged_in, author, adapter):
+    client = make_logged_in(overrides={"models.Book": NoneReturningBookAdmin})
+    data = {"title": "Ghost", "isbn": "g1", "price": "1", "status": "draft", "author": str(author.id), "_continue": "1"}
+    response = await post_form(client, f"{BOOK}/add", data)
+    assert response.status_code == 303 and _location(response) == f"{BOOK}/"
+    assert await Book.filter(isbn="g1").count() == 1 and await adapter.history.recent(0, 10) == []
+    listing = await client.get(_location(response))
+    assert "save_model returned no object, so no history was recorded." in listing.text
+
+
+async def test_service_history_failure_after_commit_is_reported(make_logged_in, book, adapter, monkeypatch, caplog):
+    client = make_logged_in(overrides={"models.Book": ServiceBackedBookAdmin})
+
+    async def broken(action, changes):
+        raise RuntimeError("history store is down")
+
+    monkeypatch.setattr(adapter.history, "insert", broken)
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Kept"})
+    assert response.status_code == 303 and (await Book.get(id=book.id)).title == "Kept"
+    listing = await client.get(_location(response))
+    assert "was changed, but its history entry could not be written." in listing.text
+
+
+# Autocomplete
+
+
+class SearchByNameAuthorAdmin(ModelAdmin):
+    search_fields = ["name"]
+
+
+class FilteredAuthorAdmin(ModelAdmin):
+    def get_queryset_filters(self, request):
+        from devadmin.adapters.base import Filter
+
+        return [Filter("name", "istartswith", "Author 0")]
+
+
+class HiddenAuthorAdmin(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+class NoPublisherBookAdmin(BookAdmin):
+    exclude = ["publisher"]
+
+
+async def _choices(client, query):
+    response = await client.get(f"{BOOK}/autocomplete?{query}")
+    assert response.status_code == 200, response.status_code
+    return response.json()["results"]
+
+
+async def test_autocomplete_searches_with_the_targets_search_fields(make_logged_in, logged_in, author):
+    assert await _choices(logged_in, "field=author&q=Tolstoy") == []
+    assert await _choices(logged_in, f"field=author&q={author.id}") == [{"id": str(author.id), "text": "Leo Tolstoy"}]
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Author": SearchByNameAuthorAdmin})
+    assert await _choices(client, "field=author&q=tolstoy") == [{"id": str(author.id), "text": "Leo Tolstoy"}]
+
+
+async def test_autocomplete_applies_the_targets_filters_and_ordering(make_logged_in, many_authors):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Author": FilteredAuthorAdmin})
+    results = await _choices(client, "field=author&q=")
+    assert [item["text"] for item in results] == [f"Author {number:02d}" for number in range(9, 0, -1)]
+
+
+async def test_autocomplete_needs_view_permission_on_the_target(make_logged_in, author):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Author": HiddenAuthorAdmin})
+    assert (await client.get(f"{BOOK}/autocomplete?field=author&q=")).status_code == 403
+
+
+async def test_autocomplete_refuses_fields_outside_the_form(make_logged_in, logged_in):
+    assert (await logged_in.get(f"{BOOK}/autocomplete?q=x")).status_code == 404
+    assert (await logged_in.get(f"{BOOK}/autocomplete?field=tags&q=")).status_code == 404
+    assert (await logged_in.get(f"{BOOK}/autocomplete?field=nope&q=")).status_code == 404
+    excluded = make_logged_in(overrides={"models.Book": NoPublisherBookAdmin})
+    assert (await excluded.get(f"{BOOK}/autocomplete?field=publisher&q=")).status_code == 404
+    sensitive = make_logged_in(overrides={}, sensitive_patterns=("password", "secret", "token", "hash", "publisher"))
+    assert (await sensitive.get(f"{BOOK}/autocomplete?field=publisher&q=")).status_code == 404
+    assert (await sensitive.get(f"{BOOK}/autocomplete?field=author&q=")).status_code == 200
+
+
+async def test_autocomplete_rejected_terms_give_no_results(logged_in, author):
+    assert await _choices(logged_in, "field=author&q=" + "1" * 201) == []
+    assert await _choices(logged_in, "field=author&q=" + "+".join(["1"] * 11)) == []
+    assert await _choices(logged_in, "field=author&q=%00") == []
+
+
+async def test_autocomplete_returns_plain_text_with_security_headers(logged_in, db):
+    markup = await Author.create(name="<b>bold</b> & co")
+    response = await logged_in.get(f"{BOOK}/autocomplete?field=author&q={markup.id}")
+    assert response.json() == {"results": [{"id": str(markup.id), "text": "<b>bold</b> & co"}]}
+    assert response.headers["content-type"] == "application/json"
+    for name, value in SECURITY_HEADERS.items():
+        assert response.headers[name] == value
+
+
+async def test_autocomplete_id_is_the_stored_to_field_value(make_kinds_logged_in):
+    client = make_kinds_logged_in()
+    await Gadget.create(code="c-1")
+    results = (await client.get("/dev-admin/m/kinds.Sticker/autocomplete?field=gadget&q=")).json()["results"]
+    assert [item["id"] for item in results] == ["c-1"]
+
+
+async def test_autocomplete_needs_a_session(client, author):
+    assert (await client.get(f"{BOOK}/autocomplete?field=author&q=")).status_code == 303
+
+
+# Rendering
+
+
+async def test_controls_follow_the_form_engine_rules(logged_in, book, superuser):
+    text = (await logged_in.get(f"{BOOK}/{book.id}/")).text
+    assert 'type="number"' not in text and " disabled" not in text
+    assert re.search(r'<input type="text" inputmode="decimal" id="field-price" name="price" value="1(\.00)?" required>', text)
+    assert re.search(r'<input type="text" id="field-title" name="title" value="Old" maxlength="255">', text)
+    assert re.search(r'<select id="field-status" name="status" required>\s*<option value="draft" selected>draft</option>', text)
+    assert '<input type="date" id="field-published_on" name="published_on" value="">' in text
+    assert re.search(r'<textarea id="field-meta" name="meta" rows="8" class="json" spellcheck="false">\n</textarea>', text)
+    assert f'data-url="/dev-admin/m/models.Book/autocomplete?field=author"' in text
+    assert f'name="author" value="{book.author_id}"' in text and "Leo Tolstoy" in text
+    assert 'data-nullable="true"' in text
+    assert '<label for="field-title">Title</label>' in text
+    assert "Not shown" in text and ">History<" in text and ">Delete<" in text
+    account = (await logged_in.get(f"/dev-admin/m/models.Account/{superuser.id}/")).text
+    assert '<input type="checkbox" id="field-is_active" name="is_active" checked>' in account
+    assert '<input type="checkbox" id="field-is_superuser" name="is_superuser" checked>' in account
+    assert "value=\"\"" not in re.search(r'<input type="checkbox"[^>]*>', account)[0]
+
+
+async def test_errors_are_linked_to_their_fields(logged_in, book):
+    text = (await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "price": "abc"})).text
+    assert 'aria-describedby="field-price-error" aria-invalid="true"' in text
+    assert '<p class="field-error" id="field-price-error">Enter a number.</p>' in text
+    assert '<div class="form-errors" role="alert"><p>Please correct the errors below.</p></div>' in text
+
+
+async def test_time_fields_and_read_only_kinds(make_kinds_logged_in):
+    client = make_kinds_logged_in()
+    gadget = await Gadget.create(code="g", blob=b"x" * 500)
+    text = (await client.get(f"/dev-admin/m/kinds.Gadget/{gadget.id}/")).text
+    assert '<input type="datetime-local" step="0.001" id="field-happened_at"' in text
+    assert '<input type="time" step="0.001" id="field-at_time"' in text
+    assert 'name="created_at"' not in text and 'name="blob"' not in text and 'name="id"' not in text
+    assert "…" in text
+
+
+async def test_text_starting_with_a_newline_survives_an_untouched_save(logged_in, adapter):
+    author = await Author.create(name="N", bio="\nfirst line")
+    page = await logged_in.get(f"/dev-admin/m/models.Author/{author.id}/")
+    assert '<textarea id="field-bio" name="bio" rows="4" class="textarea" spellcheck="true">\n\nfirst line</textarea>' in page.text
+    response = await post_form(logged_in, f"/dev-admin/m/models.Author/{author.id}/", rendered_form(page))
+    assert response.status_code == 303 and await adapter.history.recent(0, 10) == []
+
+
+class FieldsetBookAdmin(BookAdmin):
+    fieldsets = [
+        ("Main", {"fields": ["title", "isbn"]}),
+        ("Money", {"fields": ["price", "status", "author"], "collapsed": True}),
+    ]
+
+
+async def test_fieldsets_render_in_order_and_collapse(make_logged_in, book):
+    client = make_logged_in(overrides={"models.Book": FieldsetBookAdmin})
+    text = (await client.get(f"{BOOK}/{book.id}/")).text
+    assert "<legend>Main</legend>" in text and '<details class="group"><summary>Money</summary>' in text
+    assert text.index('name="title"') < text.index('name="isbn"') < text.index("Money") < text.index('name="price"')
+    assert 'name="publisher"' not in text and 'name="meta"' not in text
+    failed = await post_form(client, f"{BOOK}/{book.id}/", {**rendered_form(await client.get(f"{BOOK}/{book.id}/")), "price": "x"})
+    assert '<details class="group" open><summary>Money</summary>' in failed.text
+
+
+class AuthorShownBookAdmin(BookAdmin):
+    readonly_fields = ["author"]
+
+
+async def test_read_only_foreign_key_links_to_a_viewable_target(make_logged_in, book):
+    client = make_logged_in(overrides={"models.Book": AuthorShownBookAdmin})
+    text = (await client.get(f"{BOOK}/{book.id}/")).text
+    assert f'<a href="/dev-admin/m/models.Author/{book.author_id}/">Leo Tolstoy</a>' in text
+    assert 'name="author"' not in text
+    hidden = make_logged_in(overrides={"models.Book": AuthorShownBookAdmin, "models.Author": HiddenAuthorAdmin})
+    text = (await hidden.get(f"{BOOK}/{book.id}/")).text
+    assert "Leo Tolstoy" not in text and "/m/models.Author/" not in text
+    assert f'<div class="value">{book.author_id}</div>' in text
+
+
+async def test_sensitive_fields_stay_off_a_rerendered_page(logged_in, superuser):
+    data = {**form_of(superuser), "email": "x" * 300}
+    page = await post_form(logged_in, f"/dev-admin/m/models.Account/{superuser.id}/", data)
+    assert page.status_code == 400 and "At most 255 characters." in page.text
+    assert "password_hash" not in page.text and "hash:pw" not in page.text and "api_token" not in page.text
+    add = await logged_in.get("/dev-admin/m/models.Account/add")
+    assert "password_hash" not in add.text and "api_token" not in add.text
+
+
+async def test_every_test_model_survives_an_untouched_save_of_the_rendered_form(logged_in, books, review, superuser, adapter):
+    await Publisher.create(name="House")
+    keys = {"models.Account": Account, "models.Author": Author, "models.Book": Book, "models.Publisher": Publisher, "models.Review": Review}
+    for key, model in keys.items():
+        for obj in await model.all():
+            path = f"/dev-admin/m/{key}/{obj.pk}/"
+            page = await logged_in.get(path)
+            assert page.status_code == 200, path
+            response = await post_form(logged_in, path, rendered_form(page))
+            assert response.status_code == 303, (path, response.text[-500:])
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_pages_have_no_inline_script_style_or_handlers(make_logged_in, logged_in, book, review):
+    read_only = make_logged_in(read_only_models=["models.Review"])
+    pages = [
+        await logged_in.get(f"{BOOK}/add"),
+        await logged_in.get(f"{BOOK}/{book.id}/"),
+        await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "price": "x"}),
+        await read_only.get(f"/dev-admin/m/models.Review/{review.id}/"),
+    ]
+    for page in pages:
+        assert page.status_code in (200, 400)
+        assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page.text)
+        assert not re.search(r"\sstyle=", page.text)
+        assert not re.search(r"\son[a-z]+=", page.text)
+        assert 'src="/dev-admin/static/autocomplete.js"' in page.text
+        for name, value in SECURITY_HEADERS.items():
+            assert page.headers[name] == value
+
+
+class ForbiddingBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        raise HTTPException(403, "nope")
+
+
+class CancelledBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        raise asyncio.CancelledError()
+
+
+async def test_http_exception_from_save_model_is_passed_on(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": ForbiddingBookAdmin})
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert response.status_code == 403 and "Saving failed" not in response.text
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_cancellation_inside_save_model_is_never_caught(make_logged_in, book, adapter):
+    client = make_logged_in(overrides={"models.Book": CancelledBookAdmin})
+    with pytest.raises(asyncio.CancelledError):
+        await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "New"})
+    assert (await Book.get(id=book.id)).title == "Old"
+
+
+@pytest.mark.parametrize("code", [".", ".."])
+async def test_a_raw_path_with_an_encoded_dot_key_is_routed_to_that_object(make_kinds_logged_in, adapter, code):
+    client = make_kinds_logged_in()
+    encoded = {".": "%2E", "..": "%2E%2E"}[code]
+    created = await post_form(client, f"{CHARKEY}/add", {"code": code, "_continue": "1"})
+    assert created.status_code == 303 and _location(created) == f"{CHARKEY}/{encoded}/"
+    assert f'href="{CHARKEY}/{encoded}/"' in (await client.get(f"{CHARKEY}/")).text
+    page = await client.get(f"{CHARKEY}/{encoded}/")
+    assert page.status_code == 200 and f'<p class="object-repr">CharKey #{code}</p>' in page.text
+    assert f'href="{CHARKEY}/{encoded}/history"' in page.text and f'action="{CHARKEY}/{encoded}/"' in page.text
+    untouched = await post_form(client, f"{CHARKEY}/{encoded}/", {"_continue": "1"})
+    assert _location(untouched) == f"{CHARKEY}/{encoded}/"
+    assert [entry.kind for entry in await _history(adapter, "kinds.CharKey", code)] == ["create"]
+
+
+def test_url_encodes_dot_segments(make_config):
+    from starlette.requests import Request
+
+    from devadmin import create_admin
+    from devadmin.web.deps import url
+
+    request = Request({"type": "http", "app": create_admin(make_config()), "root_path": "/dev-admin", "headers": []})
+    assert url(request, "m", "kinds.CharKey", ".", "") == "/dev-admin/m/kinds.CharKey/%2E/"
+    assert url(request, "m", "kinds.CharKey", "..", "history") == "/dev-admin/m/kinds.CharKey/%2E%2E/history"
+    assert url(request, "m", "kinds.CharKey", "...", "") == "/dev-admin/m/kinds.CharKey/.../"
+
+
+class HiddenPublisherAdmin(ModelAdmin):
+    def has_view_permission(self, request, obj=None):
+        return False
+
+
+def _fk_markup(text, name):
+    return re.search(rf'<div class="(autocomplete|fk-plain)"[^>]*>\s*<input [^>]*name="{name}"[^>]*>', text)
+
+
+async def test_foreign_keys_to_hidden_or_excluded_models_get_a_plain_key_input(make_logged_in, book):
+    hidden = make_logged_in(overrides={"models.Book": BookAdmin, "models.Publisher": HiddenPublisherAdmin})
+    text = (await hidden.get(f"{BOOK}/{book.id}/")).text
+    assert _fk_markup(text, "publisher")[1] == "fk-plain"
+    assert _fk_markup(text, "author")[1] == "autocomplete"
+    assert "field=publisher" not in text and "field=author" in text
+    excluded = make_logged_in(exclude_models=["models.Publisher"])
+    text = (await excluded.get(f"{BOOK}/{book.id}/")).text
+    assert _fk_markup(text, "publisher")[1] == "fk-plain" and "data-autocomplete" in text
+    page = await excluded.get(f"{BOOK}/{book.id}/")
+    publisher = await Publisher.create(name="Kept")
+    response = await post_form(excluded, f"{BOOK}/{book.id}/", {**rendered_form(page), "publisher": str(publisher.id)})
+    assert response.status_code == 303 and (await Book.get(id=book.id)).publisher_id == publisher.id
+
+
+def test_flash_cookie_is_secure_when_cookies_are(make_config):
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from devadmin import create_admin
+    from devadmin.web.deps import set_flash
+
+    for secure in (True, False):
+        request = Request({"type": "http", "app": create_admin(make_config(secure_cookies=secure)), "root_path": "/dev-admin", "headers": []})
+        response = Response()
+        set_flash(response, request, "Saved.")
+        cookie = response.headers["set-cookie"]
+        assert cookie.startswith("devadmin_flash=") and "HttpOnly" in cookie and "Path=/dev-admin" in cookie
+        assert ("Secure" in cookie) is secure
+
+
+async def test_oversized_flash_cookie_is_ignored_and_cleared(logged_in, book):
+    logged_in.cookies.set("devadmin_flash", "x" * 4000, domain="testserver.local", path="/dev-admin")
+    page = await logged_in.get(f"{BOOK}/")
+    assert page.status_code == 200 and 'class="flash"' not in page.text
+    assert any(value.startswith('devadmin_flash=""') for value in page.headers.get_list("set-cookie"))
+
+
+async def _raw_get(client, path, raw_path, root_path=""):
+    from devadmin.auth import SESSION_COOKIE
+
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    cookie = f"{SESSION_COOKIE}={client.cookies.get(SESSION_COOKIE)}".encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": raw_path,
+        "query_string": b"",
+        "root_path": root_path,
+        "headers": [(b"host", b"testserver"), (b"cookie", cookie)],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    await client.asgi_app(scope, receive, send)
+    status = next(message["status"] for message in sent if message["type"] == "http.response.start")
+    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+    return status, body.decode()
+
+
+@pytest.mark.parametrize(
+    ("root_path", "path", "raw_path"),
+    [
+        ("", "/dev-admin/m/kinds.CharKey/a/b/", b"/dev-admin/m/kinds.CharKey/a%2Fb/"),
+        ("/proxy", "/proxy/dev-admin/m/kinds.CharKey/a/b/", b"/proxy/dev-admin/m/kinds.CharKey/a%2Fb/"),
+        ("/proxy", "/proxy/dev-admin/m/kinds.CharKey/a/b/", b"/dev-admin/m/kinds.CharKey/a%2Fb/"),
+        ("/pro xy", "/pro xy/dev-admin/m/kinds.CharKey/a/b/", b"/pro%20xy/dev-admin/m/kinds.CharKey/a%2Fb/"),
+    ],
+)
+async def test_keys_with_a_slash_behind_a_root_path(make_kinds_logged_in, root_path, path, raw_path):
+    client = make_kinds_logged_in()
+    await CharKey.create(code="a/b")
+    status, body = await _raw_get(client, path, raw_path, root_path)
+    assert status == 200 and '<p class="object-repr">CharKey #a/b</p>' in body
+
+
+async def test_inconsistent_raw_path_fails_closed(make_kinds_logged_in):
+    client = make_kinds_logged_in()
+    await CharKey.create(code="a/b")
+    status, _ = await _raw_get(client, "/dev-admin/m/kinds.CharKey/a/b/", b"/elsewhere/m/kinds.CharKey/a%2Fb/")
+    assert status == 404
+    status, _ = await _raw_get(client, "/dev-admin/m/kinds.CharKey/a/b/", b"/dev-admin/m/kinds.CharKey/x%2Fb/")
+    assert status == 404
+
+
+class ReadOnlyAuthorBookAdmin(BookAdmin):
+    readonly_fields = ["author"]
+
+
+async def test_autocomplete_term_rejected_by_a_host_validator_gives_no_results(logged_in, author, monkeypatch):
+    from tortoise.validators import MaxValueValidator
+
+    key = Author._meta.fields_map["id"]
+    monkeypatch.setattr(key, "validators", [*key.validators, MaxValueValidator(author.id)])
+    rejected = await logged_in.get(f"{BOOK}/autocomplete", params={"field": "author", "q": str(author.id + 1)})
+    assert rejected.status_code == 200 and rejected.json() == {"results": []}
+    accepted = await logged_in.get(f"{BOOK}/autocomplete", params={"field": "author", "q": str(author.id)})
+    assert [item["text"] for item in accepted.json()["results"]] == ["Leo Tolstoy"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"overrides": {"models.Book": BookAdmin, "models.Author": HiddenAuthorAdmin}},
+        {"overrides": {"models.Book": BookAdmin}, "exclude_models": ["models.Author"]},
+        {"overrides": {"models.Book": ReadOnlyAuthorBookAdmin, "models.Author": HiddenAuthorAdmin}},
+        {"overrides": {"models.Book": ReadOnlyAuthorBookAdmin}, "exclude_models": ["models.Author"]},
+    ],
+    ids=["editable_hidden", "editable_excluded", "readonly_hidden", "readonly_excluded"],
+)
+async def test_a_foreign_key_to_a_model_the_user_may_not_view_shows_only_the_key(make_logged_in, book, options):
+    client = make_logged_in(**options)
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert page.status_code == 200
+    assert "Leo Tolstoy" not in page.text and f"/m/models.Author/{book.author_id}/" not in page.text
+
+
+@pytest.mark.parametrize("admin_class", [BookAdmin, ReadOnlyAuthorBookAdmin], ids=["editable", "readonly"])
+async def test_a_foreign_key_to_a_viewable_model_keeps_its_display_text(make_logged_in, book, admin_class):
+    client = make_logged_in(overrides={"models.Book": admin_class})
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert "Leo Tolstoy" in page.text
+
+
+async def test_a_form_without_foreign_keys_describes_no_other_model(logged_in, author, adapter, monkeypatch):
+    assert (await logged_in.get(f"/dev-admin/m/models.Author/{author.id}/")).status_code == 200
+    described = []
+    describe = adapter.describe
+
+    def spy(model):
+        described.append(model)
+        return describe(model)
+
+    monkeypatch.setattr(adapter, "describe", spy)
+    response = await post_form(logged_in, f"/dev-admin/m/models.Author/{author.id}/", {**form_of(author), "name": "Lev"})
+    assert response.status_code == 303 and (await Author.get(id=author.id)).name == "Lev"
+    assert set(described) <= {Author, Account}
+
+
+class _SearchedAuthorAdmin(ModelAdmin):
+    search_fields = ["name", "=id", "^name", "bio"]
+
+
+class _UnsearchedAuthorAdmin(ModelAdmin):
+    search_fields = []
+
+
+async def test_the_foreign_key_widget_says_what_the_target_searches(make_logged_in, book):
+    plain = make_logged_in()
+    text = (await plain.get(f"{BOOK}/{book.id}/")).text
+    assert 'data-searches="id"' in _fk_markup(text, "author")[0] and 'placeholder="Search by id"' in _fk_markup(text, "author")[0]
+    searched = make_logged_in(overrides={"models.Book": BookAdmin, "models.Author": _SearchedAuthorAdmin})
+    text = (await searched.get(f"{BOOK}/{book.id}/")).text
+    assert 'data-searches="name, id, bio"' in text and 'placeholder="Search by name, id, bio"' in text
+    unsearched = make_logged_in(overrides={"models.Book": BookAdmin, "models.Author": _UnsearchedAuthorAdmin})
+    text = (await unsearched.get(f"{BOOK}/{book.id}/")).text
+    widget = _fk_markup(text, "author")
+    assert widget[1] == "autocomplete"
+    assert "data-searches" not in widget[0] and "placeholder" not in widget[0]

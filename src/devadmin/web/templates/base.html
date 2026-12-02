@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"attributesToSettle":["class","width","height"],"allowScriptTags":false,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}]}'>
+{% if signed_in %}<meta name="csrf-token" content="{{ csrf }}">
+{% endif %}<title>{% block title %}{% endblock %} · {{ config.title }}</title>
+<link rel="stylesheet" href="{{ url('static', 'devadmin.css') }}">
+<script src="{{ url('static', 'htmx.min.js') }}" defer></script>
+<script src="{{ url('static', 'devadmin.js') }}" defer></script>
+<script src="{{ url('static', 'autocomplete.js') }}" defer></script>
+</head>
+<body hx-boost="true">
+{% if signed_in %}
+<header class="topbar">
+  <a class="brand" href="{{ url() }}">{{ config.title }}</a>
+  <div class="account">
+    <span class="actor">{{ actor_repr }}</span>
+    <form class="logout" method="post" action="{{ url('logout') }}" data-csrf-token="{{ csrf }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button type="submit" class="link-button">Log out</button>
+    </form>
+  </div>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Models">
+    <input type="search" class="model-filter" placeholder="Filter models" aria-label="Filter models" autocomplete="off">
+    {% for group, admins in groups %}
+    <section class="group">
+      <h2>{{ group }}</h2>
+      <ul>
+        {% for item in admins %}
+        <li><a href="{{ url('m', item.info.key, '') }}">{{ item.label_plural }}</a>{% if item.read_only %} <span class="tag" title="read-only">ro</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endfor %}
+    <a class="recent" href="{{ url('history') }}">Recent actions</a>
+  </nav>
+  <main class="content">
+    <nav class="breadcrumbs" aria-label="Breadcrumbs">{% block breadcrumbs %}<a href="{{ url() }}">Home</a>{% endblock %}</nav>
+    <div class="messages">{% block messages %}{% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}{% endblock %}</div>
+    {% block content %}{% endblock %}
+  </main>
+</div>
+{% else %}
+<main class="bare">
+  <p class="bare-title">{{ config.title }}</p>
+  {{ self.content() }}
+</main>
+{% endif %}
+</body>
+</html>

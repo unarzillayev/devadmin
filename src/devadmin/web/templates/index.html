@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block breadcrumbs %}<span>Home</span>{% endblock %}
+{% block content %}
+<h1>Site administration</h1>
+<div class="index-groups">
+  {% for group, admins in index_groups %}
+  <section class="card">
+    <h2>{{ group }}</h2>
+    <ul class="model-list">
+      {% for item in admins %}
+      <li><a href="{{ url('m', item.info.key, '') }}">{{ item.label_plural }}</a>{% if item.read_only %} <span class="badge">(read-only)</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% else %}
+  <p class="muted">There are no models you can view.</p>
+  {% endfor %}
+</div>
+<p><a href="{{ url('history') }}">Recent actions</a></p>
+{% endblock %}

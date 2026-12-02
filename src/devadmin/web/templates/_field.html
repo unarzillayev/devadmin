@@ -1,0 +1,35 @@
+{%- macro checks(f) %}{% if f.required %} required{% endif %}{% if f.error %} aria-describedby="{{ f.id }}-error" aria-invalid="true"{% endif %}{% endmacro -%}
+<div class="field field-{{ field.widget }}{% if field.readonly %} readonly{% endif %}{% if field.error %} has-error{% endif %}">
+{% if field.readonly %}
+  <span class="label">{{ field.label }}</span>
+  <div class="value">{% if field.link %}<a href="{{ field.link }}">{{ field.display }}</a>{% elif field.widget in ("textarea", "json") %}<pre class="text">
+{{ field.display }}</pre>{% else %}{{ field.display }}{% endif %}</div>
+{% elif field.widget == "checkbox" %}
+  <div class="control check"><input type="checkbox" id="{{ field.id }}" name="{{ field.name }}"{% if field.value %} checked{% endif %}{{ checks(field) }}> <label for="{{ field.id }}">{{ field.label }}</label></div>
+{% else %}
+  <label for="{{ field.id }}">{{ field.label }}</label>
+  <div class="control">
+  {% if field.widget == "select" %}
+    <select id="{{ field.id }}" name="{{ field.name }}"{{ checks(field) }}>
+      {% for value, label in field.options %}<option value="{{ value }}"{% if value == field.value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  {% elif field.widget in ("textarea", "json") %}
+    <textarea id="{{ field.id }}" name="{{ field.name }}" rows="{{ 8 if field.widget == 'json' else 4 }}" class="{{ field.widget }}" spellcheck="{{ 'false' if field.widget == 'json' else 'true' }}"{{ checks(field) }}>
+{{ field.value }}</textarea>
+  {% elif field.widget == "autocomplete" %}
+    {% if field.autocomplete_url %}<div class="autocomplete" data-autocomplete data-url="{{ field.autocomplete_url }}" data-repr="{{ field.current_repr }}"{% if field.nullable %} data-nullable="true"{% endif %}{% if field.search_hint %} data-searches="{{ field.search_hint }}"{% endif %}>{% else %}<div class="fk-plain">{% endif %}
+      <input type="text" id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}" autocomplete="off" spellcheck="false"{% if field.search_hint %} placeholder="Search by {{ field.search_hint }}"{% endif %}{{ checks(field) }}>
+      <span class="fk-current">{% if field.current_repr %}{{ field.current_repr }}{% endif %} <span class="hint">(key)</span></span>
+    </div>
+  {% elif field.widget == "number" %}
+    <input type="text" inputmode="{{ field.inputmode }}" id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}"{{ checks(field) }}>
+  {% elif field.widget in ("date", "time", "datetime-local") %}
+    <input type="{{ field.widget }}"{% if field.widget != "date" %} step="0.001"{% endif %} id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}"{{ checks(field) }}>
+  {% else %}
+    <input type="text" id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}"{% if field.maxlength %} maxlength="{{ field.maxlength }}"{% endif %}{{ checks(field) }}>
+  {% endif %}
+  {% if field.hint %}<span class="hint">{{ field.hint }}</span>{% endif %}
+  </div>
+{% endif %}
+{% if field.error %}<p class="field-error" id="{{ field.id }}-error">{{ field.error }}</p>{% endif %}
+</div>
