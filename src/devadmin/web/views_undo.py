@@ -25,9 +25,9 @@ from devadmin.core.listing import scoped_rows
 from devadmin.core.values import parse_scalar
 from devadmin.core.undo import InsertPlan, Pending, insert_order
 from devadmin.history.diff import CHANGED
-from devadmin.history.encoding import SENSITIVE, encode_value, safe_text
-from devadmin.history.records import ChangeRecord, HistoryEntry
-from devadmin.history.render import display_value, links_text, printable_line
+from devadmin.history.encoding import SENSITIVE, encode_value, safe_text, unrecorded_kind
+from devadmin.history.records import ChangeRecord, HistoryEntry, related_only
+from devadmin.history.render import display_value, links_text, printable_line, shown_value, unrecorded_text
 from devadmin.web import views_form
 from devadmin.web.links import (
     LazySchema,
@@ -35,7 +35,7 @@ from devadmin.web.links import (
     LinkNames,
     LinkState,
     choosable,
-    link_sets,
+    link_sets_many,
     load_states,
     viewable,
 )
@@ -51,7 +51,7 @@ from devadmin.web.deps import (
     short_repr,
     url,
 )
-from devadmin.web.views_delete import _Models
+from devadmin.web.views_delete import MAX_SELECTED, _Models
 from devadmin.web.views_history import _object_dependent_view, _when, may_restore, own_save, single_change
 
 logger = logging.getLogger("devadmin")
@@ -85,6 +85,19 @@ EMPTY_VALUE = "-"
 LINK_BATCH = 500
 OWNER_FIELD_LOCKED = "Left out: the form of those rows does not let you edit this field."
 LINKS_LABEL = "Many-to-many links"
+ENTRY_LINKS_NOT_RECORDED = "Links were not recorded for this entry, so any many-to-many links of the rows to restore are not put back."
+UNRECORDED_OLD = {
+    "too_deep": "Nested too deeply, so its old value was not stored.",
+    "non_finite": "Holds NaN or Infinity, so its old value was not stored.",
+}
+UNRECORDED_STORED = {
+    "too_deep": "Nested too deeply, so its value was not stored",
+    "non_finite": "Holds NaN or Infinity, so its value was not stored",
+}
+TOO_LARGE = (
+    "That action changed {count} rows, more than the {limit} a restore can handle here, so it cannot be"
+    " restored from the panel. Restore those rows with a script."
+)
 LINKS_OVER_CAP = (
     f"Not recorded: the delete reached its limit of {MAX_RECORDED_LINKS} recorded links,"
     " so the links of this object are not restored."
@@ -106,13 +119,18 @@ def _action_id(raw: str) -> int:
 
 
 async def _entry_change(
-    ctx: Ctx, key: str, object_pk: str, raw_action: str, op: str
+    ctx: Ctx, key: str, object_pk: str, action_id: int, op: str, whole: bool = False
 ) -> tuple[HistoryEntry, ChangeRecord]:
-    entry = await ctx.adapter.history.action(_action_id(raw_action))
-    change = single_change(entry, key, object_pk, op) if entry is not None else None
-    if change is None:
+    only = None if whole else (key, object_pk)
+    entry = await ctx.adapter.history.action(action_id, only=only)
+    change = single_change(entry, key, object_pk, op) if entry is not None and not entry.unreadable else None
+    if change is None or related_only(change):
         raise HTTPException(404)
     return entry, change
+
+
+def restore_limit(ctx: Ctx) -> int:
+    return ctx.config.max_cascade_rows + MAX_SELECTED
 
 
 def _label_entry(change: ChangeRecord, name: str) -> dict:
@@ -133,6 +151,10 @@ def _stored_kind(change: ChangeRecord, name: str, current: FieldInfo | None) -> 
     if isinstance(kind, str):
         return kind
     return current.type.value if current is not None else None
+
+
+def _stored_kind_of(change: ChangeRecord, name: str, stored: Any) -> str | None:
+    return unrecorded_kind(stored, _label_entry(change, name))
 
 
 def _marked_sensitive(change: ChangeRecord, name: str, stored: Any, info: FieldInfo | None) -> bool:
@@ -395,6 +417,8 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
             continue
         if name in admin.sensitive or _marked_sensitive(change, name, entry, info):
             reasons[name] = SENSITIVE_REASON
+        elif isinstance(entry, dict) and _stored_kind_of(change, name, entry.get("old")):
+            reasons[name] = UNRECORDED_OLD[_stored_kind_of(change, name, entry.get("old"))]
         elif info is None:
             reasons[name] = REMOVED_REASON
         elif name not in writable:
@@ -447,12 +471,12 @@ async def _revert_plan(request: Request, admin: BoundAdmin, obj: Any, change: Ch
         else:
             visible = views_form._viewable_target(request, info) is not None
             fk_repr = reprs.get(name) if visible else None
-            shown_now = display_value(encode_value(raw.get(info.column), info, fk_repr), info.type.value, zone)
+            shown_now = shown_value(encode_value(raw.get(info.column), info, fk_repr), info.type.value, zone)
         rows.append(
             RevertRow(
                 label=_stored_label(change, name, info),
                 current=shown_now,
-                target="" if hidden else display_value(old, _stored_kind(change, name, info), zone),
+                target="" if hidden else shown_value(old, _stored_kind(change, name, info), zone, _label_entry(change, name)),
                 note=error or reasons.get(name) or WRITES,
                 hidden=hidden,
                 removed=info is None,
@@ -508,7 +532,7 @@ async def revert_page(request: Request, key: str, raw_pk: str, raw_action: str) 
     if not admin.options.has_change_permission(request, obj):
         raise HTTPException(404 if request.method == "GET" else 403)
     pk = ctx.adapter.pk_of(obj)
-    entry, change = await _entry_change(ctx, key, str(pk), raw_action, "update")
+    entry, change = await _entry_change(ctx, key, str(pk), _action_id(raw_action), "update")
     plan = await _revert_plan(request, admin, obj, change)
     if request.method == "GET":
         return await _revert_page(request, admin, key, obj, entry, plan)
@@ -674,8 +698,7 @@ class _Restore:
         self.editable_links: dict[tuple[str, str], bool] = {}
 
     def _unrecorded(self) -> set[tuple[str, str]]:
-        meta = self.entry.meta if isinstance(self.entry.meta, dict) else {}
-        listed = meta.get("links_unrecorded")
+        listed = self.meta.get("links_unrecorded")
         if not isinstance(listed, list):
             return set()
         return {
@@ -757,12 +780,15 @@ class _Restore:
             present = name in snapshot
             stored = snapshot.get(name)
             hidden = name in sensitive or (present and _marked_sensitive(change, name, stored, info))
+            deep = _stored_kind_of(change, name, stored) if present and not hidden else None
             if info.pk:
                 row.data[name] = pk
                 row.values.append(ValueRow(label, printable_line(safe_text(pk)), "The original key.", False, False))
                 continue
             shown = "" if hidden or not present else display_value(stored, _stored_kind(change, name, info), self.zone)
-            if present and not hidden and info.type is not FieldType.UNSUPPORTED:
+            if deep:
+                shown = unrecorded_text(stored, _label_entry(change, name)) or shown
+            if present and not hidden and not deep and info.type is not FieldType.UNSUPPORTED:
                 try:
                     value = stored_value(info, stored, convert)
                 except ValueError as exc:
@@ -776,7 +802,7 @@ class _Restore:
                 row.data[name] = value
                 row.values.append(ValueRow(label, shown, note, False, False))
                 continue
-            reason = _reason(hidden, present)
+            reason = UNRECORDED_STORED[deep] if deep else _reason(hidden, present)
             if info.nullable or info.has_default:
                 row.values.append(ValueRow(label, shown, _unstored(reason, info), hidden, False))
                 continue
@@ -1003,8 +1029,30 @@ class _Restore:
                 found.add(parent)
         return found
 
+    @property
+    def meta(self) -> dict:
+        if self.entry.source != "panel" or not isinstance(self.entry.meta, dict):
+            return {}
+        return self.entry.meta
+
+    @property
+    def inline(self) -> bool:
+        return isinstance(self.meta.get("inline"), dict)
+
+    def links_unrecorded(self, rows: list[_Row]) -> bool:
+        for change in self.deletes:
+            labels = change.field_labels if isinstance(change.field_labels, dict) else {}
+            if isinstance(change.changes, dict) and "linked_from" in change.changes:
+                return False
+            if any(isinstance(label, dict) and label.get("type") == "m2m" for label in labels.values()):
+                return False
+        linked = {key for link in self.link_fields if link.removed_with_ends for key in (link.model_key, link.target)}
+        return any(row.key in linked for row in rows)
+
     def selected(self) -> set[int]:
-        meta = self.entry.meta if isinstance(self.entry.meta, dict) else {}
+        meta = self.meta
+        if self.inline:
+            return set(range(len(self.deletes)))
         chosen = meta.get("selected")
         if not isinstance(chosen, dict) or not isinstance(chosen.get("pks"), list):
             return set()
@@ -1059,6 +1107,8 @@ class _Restore:
         for change in self.entry.changes:
             if change.op != "update" or not isinstance(change.model_key, str) or not isinstance(change.changes, dict):
                 continue
+            if self.inline:
+                continue
             before = len(unstored)
             references = self.references(change, unstored, deleted_models)
             if references or len(unstored) > before:
@@ -1067,8 +1117,9 @@ class _Restore:
                 relation = reference.info.relation
                 target = self.index[(relation.target, relation.target_pk, _key_text(reference.old))]
                 (closure if target in members else others).references.append(reference)
-        self.untouched = sum(1 for change in self.entry.changes if id(change) not in listed)
-        self.other_changes = sum(1 for change in self.entry.changes if change is not self.change)
+        counted = [change for change in self.entry.changes if not related_only(change)]
+        self.untouched = sum(1 for change in counted if id(change) not in listed)
+        self.other_changes = sum(1 for change in counted if change is not self.change)
         return closure, others, unstored
 
     def points_at_target(self, position: int) -> bool:
@@ -1214,7 +1265,7 @@ class _Restore:
             prefix = "" if row.change is self.change else f"{self.subject(row.change)}: "
             problems.extend(prefix + problem for problem in found[position])
         pendings = [
-            Pending(needs[position], frozenset(info.name for info in row.fields if info.nullable))
+            Pending(needs[position], frozenset(info.name for info in row.fields if info.nullable), row.key)
             for position, row in enumerate(rows)
         ]
         plan = insert_order(pendings)
@@ -1245,29 +1296,34 @@ class _Restore:
     ) -> list[_Reference]:
         adapter = self.ctx.adapter
         history = self.ctx.history
-        for position in plan.order:
-            row = rows[position]
-            deferred = plan.deferred.get(position, [])
-            data = {name: None if name in deferred else value for name, value in row.data.items()}
-            await self.write(adapter.restore(self.models.info(row.key).model, data))
+        for batch in plan.batches:
+            key = rows[batch[0]].key
+            datas = []
+            for position in batch:
+                deferred = plan.deferred.get(position, [])
+                datas.append({name: None if name in deferred else value for name, value in rows[position].data.items()})
+            await self.write(adapter.restore_many(self.models.info(key).model, datas))
         for position, names in plan.deferred.items():
             row = rows[position]
             obj = await adapter.get(self.models.info(row.key).model, row.pk)
             await self.write(adapter.update(obj, {name: row.data[name] for name in names}))
+        befores = await self.fetch_all([(reference.key, reference.pk) for reference in references])
+        groups: dict[tuple[str, str, str | None], list[_Reference]] = {}
+        for reference in references:
+            if (reference.key, key_text(reference.pk)) in befores:
+                cleared = None if reference.cleared is None else safe_text(reference.cleared)
+                groups.setdefault((reference.key, reference.info.name, cleared), []).append(reference)
+        written_references: set[int] = set()
+        for (key, name, _), group in groups.items():
+            values = [(reference.pk, reference.value) for reference in group]
+            done = await self.write(adapter.set_many_if(self.models.info(key).model, name, group[0].cleared, values))
+            done_texts = {key_text(pk) for pk in done}
+            written_references.update(id(reference) for reference in group if key_text(reference.pk) in done_texts)
         changed = []
         late = []
         for reference in references:
-            model = self.models.info(reference.key).model
-            obj = await adapter.get(model, reference.pk)
-            if obj is None:
-                late.append(reference)
-                continue
-            before = history.snapshot(obj)
-            written = await self.write(
-                adapter.set_if(model, reference.pk, reference.info.name, reference.cleared, reference.value)
-            )
-            if written:
-                changed.append((reference, before))
+            if id(reference) in written_references:
+                changed.append((reference, history.snapshot(befores[(reference.key, key_text(reference.pk))])))
             else:
                 late.append(reference)
         restored = {(row.key, key_text(row.pk)) for row in rows}
@@ -1279,18 +1335,18 @@ class _Restore:
             if mark not in restored:
                 owner = owners.setdefault(mark, (write.model, write.owner, set()))
                 owner[2].add(write.field)
-        link_befores = {}
-        for mark, (key, pk, names) in owners.items():
-            infos = [info for info in self.fields(key) if info.name in names]
-            obj = await adapter.get(self.models.info(key).model, pk)
-            if obj is not None:
-                link_befores[mark] = (history.snapshot(obj), await link_sets(self.ctx, key, pk, infos), infos)
-        grouped: dict[tuple[str, str, str], tuple[Any, list[Any]]] = {}
+        owner_rows = await self.fetch_all([(key, pk) for key, pk, _ in owners.values()])
+        present = [mark for mark in owners if mark in owner_rows]
+        owner_links = await self.link_sets_of([owners[mark] for mark in present])
+        link_befores = {
+            mark: (history.snapshot(owner_rows[mark]), owner_links[index][0], owner_links[index][1])
+            for index, mark in enumerate(present)
+        }
+        grouped: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
         for write in links.writes if links is not None else []:
-            group = grouped.setdefault((write.model, write.field, key_text(write.owner)), (write.owner, []))
-            group[1].append(write.target)
-        for (key, name, _), (owner, targets) in grouped.items():
-            await self.write(adapter.add_links(self.models.info(key).model, name, owner, targets))
+            grouped.setdefault((write.model, write.field), []).append((write.owner, write.target))
+        for (key, name), pairs in grouped.items():
+            await self.write(adapter.add_links_many(self.models.info(key).model, name, pairs))
         meta = {"restore": _entry_meta(self.entry, self.key, str(self.pk))}
         async with history.action(
             actor=self.ctx.actor,
@@ -1300,21 +1356,64 @@ class _Restore:
             ip=client_address(self.request),
             meta=meta,
         ) as act:
-            for position in plan.order:
-                row = rows[position]
-                names = set(row.links) | written.get((row.key, key_text(row.pk)), set())
-                infos = [info for info in self.fields(row.key) if info.name in names]
-                created = await link_sets(self.ctx, row.key, row.pk, infos) if infos else {}
-                await act.record_create(await adapter.get(self.models.info(row.key).model, row.pk), links=created)
-            for reference, before in changed:
-                obj = await adapter.get(self.models.info(reference.key).model, reference.pk)
-                await act.record_update(obj, before=before)
-            for mark, (snapshot, links_before, infos) in link_befores.items():
-                key, pk, _ = owners[mark]
-                obj = await adapter.get(self.models.info(key).model, pk)
-                links_after = await link_sets(self.ctx, key, pk, infos)
-                await act.record_update(obj, before=snapshot, links_before=links_before, links_after=links_after)
+            ordered = [rows[position] for position in plan.order]
+            created_rows = await self.fetch_all([(row.key, row.pk) for row in ordered])
+            wanted = [
+                (row.key, row.pk, set(row.links) | written.get((row.key, key_text(row.pk)), set())) for row in ordered
+            ]
+            created_links = await self.link_sets_of(wanted)
+            await act._record_creates(
+                [
+                    (created_rows.get((row.key, key_text(row.pk))), created_links[index][0])
+                    for index, row in enumerate(ordered)
+                ]
+            )
+            afters = await self.fetch_all([(reference.key, reference.pk) for reference, _ in changed])
+            await act._record_updates(
+                [
+                    (afters.get((reference.key, key_text(reference.pk))), before, None, None)
+                    for reference, before in changed
+                ]
+            )
+            marks = list(link_befores)
+            owner_afters = await self.fetch_all([(owners[mark][0], owners[mark][1]) for mark in marks])
+            links_after = await self.link_sets_of([owners[mark] for mark in marks])
+            await act._record_updates(
+                [
+                    (owner_afters.get(mark), link_befores[mark][0], link_befores[mark][1], links_after[index][0])
+                    for index, mark in enumerate(marks)
+                ]
+            )
         return late
+
+    async def fetch_all(self, wanted: list[tuple[str, Any]]) -> dict[tuple[str, str], Any]:
+        by_key: dict[str, dict[str, Any]] = {}
+        for key, pk in wanted:
+            by_key.setdefault(key, {})[key_text(pk)] = pk
+        found: dict[tuple[str, str], Any] = {}
+        for key, pks in by_key.items():
+            values = list(pks.values())
+            for start in range(0, len(values), LINK_BATCH):
+                rows = await self.models.fetch(key, values[start : start + LINK_BATCH])
+                found.update({(key, key_text(pk)): obj for pk, obj in rows.items()})
+        return found
+
+    async def link_sets_of(
+        self, wanted: list[tuple[str, Any, set[str]]]
+    ) -> list[tuple[dict[str, Any], list[FieldInfo]]]:
+        results: list[tuple[dict[str, Any], list[FieldInfo]]] = [({}, []) for _ in wanted]
+        groups: dict[tuple[str, frozenset[str]], list[int]] = {}
+        for index, (key, _, names) in enumerate(wanted):
+            infos = [info for info in self.fields(key) if info.name in names]
+            results[index] = ({}, infos)
+            if infos:
+                groups.setdefault((key, frozenset(names)), []).append(index)
+        for (key, _), indexes in groups.items():
+            infos = results[indexes[0]][1]
+            sets = await link_sets_many(self.ctx, key, [wanted[index][1] for index in indexes], infos)
+            for index, found in zip(indexes, sets, strict=True):
+                results[index] = (found, infos)
+        return results
 
     async def write(self, pending: Awaitable[Any]) -> Any:
         adapter = self.ctx.adapter
@@ -1362,10 +1461,15 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         pk = parse_key(request, admin, raw_pk)
     except ValueError:
         raise HTTPException(404) from None
-    entry, change = await _entry_change(ctx, key, str(pk), raw_action, "delete")
+    action_id = _action_id(raw_action)
+    await _entry_change(ctx, key, str(pk), action_id, "delete")
     existing = await ctx.adapter.get(admin.info.model, pk)
     if existing is not None:
         return _exists_again(request, admin, key, pk, existing)
+    count = await ctx.adapter.history.change_count(action_id)
+    if count > restore_limit(ctx):
+        return _too_large(request, count, restore_limit(ctx))
+    entry, change = await _entry_change(ctx, key, str(pk), action_id, "delete", whole=True)
     restore = _Restore(request, admin, key, pk, entry, change)
     await restore.prepare()
     target = restore.row(change, pk)
@@ -1429,6 +1533,7 @@ async def restore_page(request: Request, key: str, raw_pk: str, raw_action: str)
         firsts=[] if can_submit else list(restore.firsts.items()),
         together_text=_together_text(closure, others) if together else "",
         untouched_text=_untouched_text(restore.untouched),
+        entry_links_note=ENTRY_LINKS_NOT_RECORDED if restore.links_unrecorded(everything_rows) else "",
         other_changes=restore.other_changes,
         show_closure=closure.present,
         show_others=others.present,
@@ -1492,6 +1597,16 @@ def _exists_again(request: Request, admin: BoundAdmin, key: str, pk: Any, existi
         message="A row with this key exists again, so there is nothing to restore.",
         object_link=link,
         object_label=f"Open {admin.label.lower()} {text}",
+    )
+
+
+def _too_large(request: Request, count: int, limit: int) -> Response:
+    return render(
+        request,
+        "error.html",
+        400,
+        title="Cannot restore here",
+        message=TOO_LARGE.format(count=count, limit=limit),
     )
 
 

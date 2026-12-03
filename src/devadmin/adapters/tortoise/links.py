@@ -131,6 +131,36 @@ async def add_links(model: type[Model], name: str, pk: Any, targets: list[Any]) 
     return len(missing)
 
 
+async def add_links_many(model: type[Model], name: str, pairs: list[tuple[Any, Any]]) -> int:
+    field = declared(model, name)
+    if not pairs:
+        return 0
+    table = Table(field.through)
+    db = model._meta.db
+    target = field.related_model
+    wanted = list(dict.fromkeys((_stored(model, [owner])[0], _stored(target, [other])[0]) for owner, other in pairs))
+    existing: set[tuple[Any, Any]] = set()
+    for chunk in _chunks(wanted, WRITE_BATCH):
+        owners = list(dict.fromkeys(owner for owner, _ in chunk))
+        others = list(dict.fromkeys(other for _, other in chunk))
+        statement = (
+            db.query_class.from_(table)
+            .select(table[field.backward_key], table[field.forward_key])
+            .where(table[field.backward_key].isin(owners) & table[field.forward_key].isin(others))
+        )
+        for row in await db.execute_query_dict(*statement.get_parameterized_sql()):
+            owner = _stored(model, [_loaded(model, row[field.backward_key])])[0]
+            other = _stored(target, [_loaded(target, row[field.forward_key])])[0]
+            existing.add((owner, other))
+    missing = [pair for pair in wanted if pair not in existing]
+    for chunk in _chunks(missing, WRITE_BATCH):
+        statement = db.query_class.into(table).columns(table[field.backward_key], table[field.forward_key])
+        for owner, other in chunk:
+            statement = statement.insert(owner, other)
+        await db.execute_query(*statement.get_parameterized_sql())
+    return len(missing)
+
+
 async def remove_links(model: type[Model], name: str, pk: Any, targets: list[Any]) -> int:
     field = declared(model, name)
     if not targets:

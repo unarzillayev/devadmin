@@ -830,16 +830,17 @@ async def test_a_database_refusal_during_restore_rolls_everything_back(logged_in
     author = author_with_books_and_reviews
     await _delete(logged_in, AUTHOR, author.id)
     deleted = await _latest(adapter)
-    original = type(adapter).restore
+    original = type(adapter).restore_many
     calls = []
 
-    async def failing(self, model, data):
+    async def failing(self, model, rows):
         calls.append(model)
-        if model is Book and len(calls) > 2:
+        if model is Book:
+            await original(self, model, rows[:1])
             raise IntegrityError("UNIQUE constraint failed: book.isbn")
-        return await original(self, model, data)
+        return await original(self, model, rows)
 
-    monkeypatch.setattr(type(adapter), "restore", failing)
+    monkeypatch.setattr(type(adapter), "restore_many", failing)
     response = await post_form(logged_in, _undo(AUTHOR, author.id, deleted.action_id, "restore"), {"_related": "1"})
     assert response.status_code == 400
     assert "The database rejected this restore: UNIQUE constraint failed: book.isbn" in _text(response)
@@ -860,6 +861,25 @@ def test_insert_order_puts_parents_first_and_is_deterministic():
     assert insert_order([Pending({"a": 1}), Pending({"b": 0})]) is None
     chosen = insert_order([Pending({"a": 1}), Pending({"b": 0}, frozenset({"b"}))])
     assert chosen.order == [1, 0] and chosen.deferred == {1: ["b"]}
+
+
+def test_insert_batches_group_rows_by_model_after_the_rows_they_need():
+    from devadmin.core.undo import Pending, insert_order
+
+    rows = [
+        Pending({}, group="author"),
+        Pending({"author": 0}, group="book"),
+        Pending({"author": 0}, group="book"),
+        Pending({"book": 1}, group="review"),
+        Pending({"parent": 1, "author": 0}, group="book"),
+        Pending({}, group="author"),
+        Pending({"review": 3}, group="book"),
+    ]
+    plan = insert_order(rows)
+    assert plan.batches == [[0, 5], [1, 2, 4], [3], [6]]
+    assert sorted(index for batch in plan.batches for index in batch) == list(range(7))
+    cycle = insert_order([Pending({"a": 1}, frozenset({"a"}), "x"), Pending({"b": 0}, frozenset({"b"}), "y")])
+    assert cycle.batches == [[0], [1]]
 
 
 @pytest.mark.parametrize("kind, stored, text", [
@@ -1187,14 +1207,14 @@ async def test_a_reference_set_by_someone_else_during_the_restore_is_left_alone(
     await _delete(logged_in, AUTHOR, writer.id)
     deleted = await _latest(adapter)
     elsewhere = await Book.create(title="Elsewhere", isbn="else", price=1, status="draft", author=author)
-    original = type(adapter).set_if
+    original = type(adapter).set_many_if
 
-    async def racing(self, model, pk, field, expected, value):
-        if pk == review.id:
+    async def racing(self, model, field, expected, values):
+        if review.id in [pk for pk, _ in values]:
             await Review.filter(id=review.id).update(book_id=elsewhere.id)
-        return await original(self, model, pk, field, expected, value)
+        return await original(self, model, field, expected, values)
 
-    monkeypatch.setattr(type(adapter), "set_if", racing)
+    monkeypatch.setattr(type(adapter), "set_many_if", racing)
     response = await post_form(logged_in, _undo(AUTHOR, writer.id, deleted.action_id, "restore"), {"_related": "1"})
     assert response.status_code == 303
     flash = await logged_in.get(response.headers["location"])
@@ -1842,3 +1862,113 @@ async def test_a_restore_never_pushes_an_owner_past_the_link_bound(logged_in, bo
     assert await Tag.filter(id__in=[first.id, second.id]).count() == 2
     assert await _tag_names(book) == ["first", "kept"]
     assert "1 link was put back. 1 link was left out." in _text(await logged_in.get(response.headers["location"]))
+
+
+async def test_links_to_many_restored_targets_are_checked_in_one_batch(logged_in, author, adapter, monkeypatch):
+    import devadmin.web.views_undo
+
+    books = [
+        await Book.create(title=f"B{number}", isbn=f"batch-{number}", price=1, status="draft", author=author)
+        for number in range(3)
+    ]
+    tags = [await Tag.create(name=f"t{number}") for number in range(20)]
+    for book in books:
+        await book.tags.add(*tags)
+    response = await post_form(
+        logged_in,
+        "/dev-admin/m/models.Tag/action",
+        {"action": "delete_selected", "selected": [str(tag.id) for tag in tags], "confirmed": "1"},
+    )
+    assert response.status_code == 303
+    deleted = await _latest(adapter)
+    calls = {"count_links": 0, "scoped_rows": 0}
+    count_links, scoped_rows = adapter.count_links, devadmin.web.views_undo.scoped_rows
+
+    async def counted_links(*args, **kwargs):
+        calls["count_links"] += 1
+        return await count_links(*args, **kwargs)
+
+    async def counted_rows(*args, **kwargs):
+        calls["scoped_rows"] += 1
+        return await scoped_rows(*args, **kwargs)
+
+    monkeypatch.setattr(logged_in.devadmin.config.adapter, "count_links", counted_links)
+    monkeypatch.setattr(devadmin.web.views_undo, "scoped_rows", counted_rows)
+    path = _undo("/dev-admin/m/models.Tag", tags[0].id, deleted.action_id, "restore")
+    response = await post_form(logged_in, path, {"_others": "1"})
+    assert response.status_code == 303
+    assert calls == {"count_links": 1, "scoped_rows": 1}
+    assert [len(await book.tags.all()) for book in books] == [20, 20, 20]
+
+
+async def _restore_scenario(client, adapter, size, prefix="a"):
+    import hashlib
+    import json
+    from datetime import date
+
+    from tests.app.models import Publisher, Tag
+
+    writer = await Author.create(name="Prolific")
+    house = await Publisher.create(name="House")
+    tags = [await Tag.create(name=f"{prefix} tag {number}") for number in range(3)]
+    for number in range(size):
+        book = await Book.create(
+            title=f"Book {number}", isbn=f"{prefix}-{number}", price=Decimal("12.35"), status=Status.published,
+            published_on=date(2001, 2, 3) if number % 2 else None, meta={"n": number, "lang": "en"} if number % 3 else None,
+            author=writer, publisher=house if number % 2 else None,
+        )
+        await book.tags.add(*tags[: number % 3 + 1])
+        if number % 2 == 0:
+            await Review.create(body=f"Review {number}", rating=4, book=book)
+    await _delete(client, AUTHOR, writer.id)
+    deleted = await _latest(adapter)
+    path = _undo(AUTHOR, writer.id, deleted.action_id, "restore")
+    return path, lambda entry: hashlib.sha256(json.dumps(
+        [(c.model_key, c.object_pk, c.object_repr, c.op, c.changes, c.snapshot, c.field_labels) for c in entry.changes],
+        sort_keys=True, default=str,
+    ).encode()).hexdigest()
+
+
+async def test_a_large_restore_costs_queries_by_model_not_by_row(logged_in, adapter, count_queries):
+    path, _ = await _restore_scenario(logged_in, adapter, 4)
+    with count_queries() as small:
+        assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 303
+    path, _ = await _restore_scenario(logged_in, adapter, 60, "b")
+    with count_queries() as large:
+        assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 303
+    created = await _latest(adapter)
+    assert len(created.changes) == 1 + 60 + 30
+    assert large.count <= small.count + 4
+
+
+async def test_a_large_restore_records_the_same_history(logged_in, adapter):
+    path, digest = await _restore_scenario(logged_in, adapter, 7)
+    assert (await post_form(logged_in, path, {"_related": "1"})).status_code == 303
+    created = await _latest(adapter)
+    assert digest(created) == "5cd33cab5eedbfca0bd929a522a2828d879c84071b2338d72b8935b9bdb13b17"
+
+
+async def test_restoring_a_tag_linked_from_many_books_records_the_same_history(logged_in, adapter, count_queries):
+    import hashlib
+    import json
+
+    from tests.app.models import Tag
+
+    writer = await Author.create(name="Linked")
+    shared = await Tag.create(name="shared")
+    other = await Tag.create(name="other")
+    for number in range(6):
+        book = await Book.create(title=f"Linked {number}", isbn=f"l-{number}", price=Decimal("3.25"), status=Status.draft, author=writer)
+        await book.tags.add(shared, *([other] if number % 2 else []))
+    await _delete(logged_in, "/dev-admin/m/models.Tag", shared.id)
+    deleted = await _latest(adapter)
+    with count_queries() as counter:
+        response = await post_form(logged_in, _undo("/dev-admin/m/models.Tag", shared.id, deleted.action_id, "restore"), {})
+    assert response.status_code == 303
+    created = await _latest(adapter)
+    digest = hashlib.sha256(json.dumps(
+        [(c.model_key, c.object_pk, c.object_repr, c.op, c.changes, c.snapshot, c.field_labels) for c in created.changes],
+        sort_keys=True, default=str,
+    ).encode()).hexdigest()
+    assert digest == "7dc2cdf02be1049e6101c1495a7249c5b79b7e77f6849f8d57f2e013cd4e4b57"
+    assert counter.count <= 40

@@ -1111,3 +1111,69 @@ async def test_restore_checks_required_values_and_numbers(db, adapter, author):
         await adapter.restore(Author, {"id": 5, "name": None})
     with pytest.raises(RejectedValue, match="Price is out of range"):
         await adapter.restore(Book, {"id": 5, "title": "t", "isbn": "i", "price": Decimal("1" * 40), "status": Status.draft, "author": author.id})
+
+
+async def test_restore_many_inserts_rows_in_one_statement_and_moves_the_key_on(db, adapter, count_queries):
+    rows = [{"id": 100 + number, "name": f"Back {number}", "bio": '"quoted"' if number else None} for number in range(50)]
+    with count_queries() as counter:
+        await adapter.restore_many(Author, rows)
+    assert counter.count <= 3
+    assert await Author.filter(id__gte=100).count() == 50 and (await Author.get(id=101)).bio == '"quoted"'
+    assert (await Author.create(name="Next")).id == 150
+    await adapter.restore_many(Author, [])
+
+
+async def test_restore_many_saves_rows_one_by_one_when_the_model_has_its_own_save(kinds_db, adapter):
+    from tests.app.kinds import Slot
+
+    await adapter.restore_many(Slot, [{"id": 7, "code": "a", "meta": "text"}, {"id": 8, "code": "b"}])
+    assert [(slot.full_code, slot.meta) for slot in await Slot.all().order_by("id")] == [("SLOT-a", "text"), ("SLOT-b", None)]
+
+
+async def test_restore_many_refuses_what_restore_refuses(db, adapter):
+    with pytest.raises(ValueError, match="needs its primary key"):
+        await adapter.restore_many(Author, [{"id": 1, "name": "a"}, {"name": "No key"}])
+    with pytest.raises(RejectedValue, match="Name is required"):
+        await adapter.restore_many(Author, [{"id": 5, "name": None}])
+    assert not await Author.exists()
+
+
+async def test_set_many_if_writes_only_rows_still_holding_the_expected_value(db, adapter, author, count_queries):
+    books = [await Book.create(title=f"b{n}", isbn=f"i{n}", price=1, status=Status.draft, author=author) for n in range(3)]
+    reviews = [await Review.create(body="x", rating=1, book=None) for _ in range(4)]
+    await Review.filter(id=reviews[3].id).update(book_id=books[0].id)
+    values = [(reviews[0].id, books[2].id), (reviews[1].id, books[1].id), (reviews[3].id, books[2].id)]
+    with count_queries() as counter:
+        written = await adapter.set_many_if(Review, "book", None, values)
+    assert sorted(written) == [reviews[0].id, reviews[1].id] and counter.count == 2
+    assert [review.book_id for review in await Review.all().order_by("id")] == [books[2].id, books[1].id, None, books[0].id]
+    assert await adapter.set_many_if(Review, "book", None, [(reviews[0].id, books[0].id)]) == []
+    with pytest.raises(ValueError):
+        await adapter.set_many_if(Review, "id", None, [])
+
+
+async def test_fk_reprs_many_reads_each_target_once(db, adapter, author, count_queries):
+    house = await Publisher.create(name="House")
+    books = [
+        await Book.create(title=f"b{n}", isbn=f"i{n}", price=1, status=Status.draft, author=author, publisher=house if n % 2 else None)
+        for n in range(6)
+    ]
+    with count_queries() as counter:
+        reprs = await adapter.fk_reprs_many(books)
+    assert counter.count == 2
+    assert reprs == [await adapter.fk_reprs(book) for book in books]
+    assert await adapter.fk_reprs_many([]) == []
+
+
+async def test_add_links_many_skips_existing_links(db, adapter, author, count_queries):
+    tags = [await Tag.create(name=f"t{n}") for n in range(3)]
+    books = [await Book.create(title=f"b{n}", isbn=f"i{n}", price=1, status=Status.draft, author=author) for n in range(2)]
+    await books[0].tags.add(tags[0])
+    pairs = [(books[0].id, tags[0].id), (books[0].id, tags[1].id), (books[1].id, tags[2].id), (books[1].id, tags[2].id)]
+    with count_queries() as counter:
+        assert await adapter.add_links_many(Book, "tags", pairs) == 2
+    assert counter.count == 2
+    assert sorted(await adapter.read_links(Book, "tags", [book.id for book in books], "owner", 10)) == sorted(
+        [(books[0].id, tags[0].id), (books[0].id, tags[1].id), (books[1].id, tags[2].id)]
+    )
+    assert await adapter.add_links_many(Book, "tags", []) == 0

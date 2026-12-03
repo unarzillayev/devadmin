@@ -1,4 +1,5 @@
 import importlib
+import logging
 import inspect
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -9,10 +10,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 from devadmin.adapters.base import FieldInfo, FieldType, ModelInfo
 from devadmin.config import AdminConfig
 from devadmin.core.binding import ActionSpec, BoundAdmin, Column, bind_admin, list_problem, model_label, plural_label
+from devadmin.core.inlines import bind_inlines
 from devadmin.core.options import ConfigError, ModelAdmin
 
 if TYPE_CHECKING:
     from starlette.requests import Request
+
+logger = logging.getLogger("devadmin")
 
 __all__ = ["ActionSpec", "BoundAdmin", "Column", "Site", "model_label", "plural_label", "register"]
 
@@ -26,12 +30,33 @@ _registry: list[tuple[str, Any]] = []
 
 _ADAPTER_METHODS = {
     "query_keys": "model, query, limit",
+    "count_up_to": "model, query, limit",
     "link_fields": "",
     "count_links": "model, field, keys, side",
     "read_links": "model, field, keys, side, limit",
     "add_links": "model, field, pk, targets",
     "remove_links": "model, field, pk, targets",
+    "add_links_many": "model, field, pairs",
+    "restore_many": "model, rows",
+    "set_many_if": "model, field, expected, values",
+    "fk_reprs_many": "objs",
 }
+
+
+def _unindexed_inlines(admins: Mapping[str, BoundAdmin], indexed: Callable[[Any, str], bool]) -> list[str]:
+    found = []
+    for admin in admins.values():
+        for inline in admin.inlines:
+            child = admins.get(inline.model)
+            if child is None or indexed(child.info.model, inline.fk.name):
+                continue
+            column = inline.fk.column
+            found.append(
+                f"{inline.name} [{admin.info.key}]: {inline.model}.{inline.fk.name} (column {column}) has no index,"
+                f" so loading the rows of one {admin.info.key} scans the whole table of {inline.model}; add"
+                f" db_index=True to the field or an index that starts with {column}"
+            )
+    return found
 
 
 def _registration_identity(key: str, cls: Any) -> tuple[str, str | None, str | None]:
@@ -197,8 +222,16 @@ class Site:
                 group=groups[key],
                 shared=shared[override] > 1,
             )
+        warnings: list[str] = []
+        fills = getattr(config.adapter, "fills_fields", None)
+        bind_inlines(admins, schema, sensitive, errors, warnings, fills if callable(fills) else None)
         if errors:
             raise ConfigError("\n".join(errors))
+        indexed = getattr(config.adapter, "indexed", None)
+        if callable(indexed):
+            warnings.extend(_unindexed_inlines(admins, indexed))
+        for warning in warnings:
+            logger.warning("%s", warning)
         self._sensitive = sensitive
         self._admins = admins
         self.zone, self.zone_name = zone, zone_name

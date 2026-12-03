@@ -24,6 +24,7 @@
 </fieldset>
 {% if group.collapsed %}</details>{% endif %}
 {% endfor %}
+{% for inline in inlines %}{% include "_inline.html" %}{% endfor %}
 {% if view_only %}</div>{% else %}
 <div class="submit-row">
   <button type="submit" class="button primary">Save</button>

@@ -957,6 +957,10 @@ input[type="checkbox"] {
   resize: vertical;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .hint {
   color: var(--muted);
   font-size: 0.9rem;
@@ -977,10 +981,18 @@ input[type="checkbox"] {
 .autocomplete,
 .fk-plain {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+}
+
+.autocomplete input[type="text"],
+.fk-plain input[type="text"] {
+  flex: 0 1 28rem;
+  min-width: 0;
 }
 
 .autocomplete-results {
@@ -1274,7 +1286,7 @@ input[type="checkbox"] {
 
 @media (max-width: 760px) {
   .layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .sidebar {
@@ -1780,4 +1792,119 @@ input[type="checkbox"] {
   gap: 0.5rem;
   margin: 1rem 0 0;
   font-weight: 600;
+}
+
+.inline-group {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.inline-group h2 {
+  margin-bottom: 0.6rem;
+}
+
+.inline-note,
+.inline-error {
+  margin: 0 0 0.6rem;
+}
+
+.inline-scroll {
+  position: relative;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.inline-rows {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.inline-rows th,
+.inline-rows td {
+  text-align: left;
+  padding: 0.35rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.inline-rows th {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.inline-rows .field {
+  display: block;
+  padding: 0;
+  border: 0;
+}
+
+.inline-rows .field > label,
+.inline-rows .field > .label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.inline-rows .field .control.check {
+  padding: 0.3rem 0;
+}
+
+.inline-rows .field .control.check label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.inline-rows .field input[type="text"],
+.inline-rows .field select {
+  width: 100%;
+  min-width: 7rem;
+}
+
+.inline-rows .field textarea {
+  width: 100%;
+  min-width: 12rem;
+}
+
+.inline-rows .field-error {
+  margin-top: 0.2rem;
+}
+
+.inline-rows .inline-delete,
+.inline-rows .inline-open {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.inline-rows tr.has-error td {
+  background: var(--danger-soft);
+}
+
+.inline-rows tr.inline-row-error td {
+  padding-top: 0;
+}
+
+.inline-add {
+  margin: 0.6rem 0 0.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.inline-empty {
+  margin: 0.5rem 0;
 }

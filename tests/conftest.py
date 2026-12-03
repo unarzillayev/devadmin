@@ -92,6 +92,8 @@ def adapter():
 class QueryCounter:
     def __init__(self) -> None:
         self.count = 0
+        self.rows = 0
+        self.statements: list[str] = []
 
 
 def _client_classes(base: type) -> list[type]:
@@ -105,7 +107,13 @@ def _counted(method, counter: QueryCounter):
     @wraps(method)
     async def counting(*args, **kwargs):
         counter.count += 1
-        return await method(*args, **kwargs)
+        counter.statements.append(str(args[1]) if len(args) > 1 else "")
+        result = await method(*args, **kwargs)
+        if method.__name__ == "execute_query_dict" and isinstance(result, list):
+            counter.rows += len(result)
+        elif method.__name__ == "execute_query" and isinstance(result, tuple) and len(result) == 2:
+            counter.rows += len(result[1])
+        return result
 
     return counting
 

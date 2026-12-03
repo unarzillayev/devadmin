@@ -33,7 +33,7 @@ _HOOKS = (
     "delete_model",
 )
 _WRITE_PERMISSIONS = ("has_add_permission", "has_change_permission", "has_delete_permission")
-_METHOD_NAMED_OPTIONS = ("label", "label_plural", "export")
+_METHOD_NAMED_OPTIONS = ("label", "label_plural", "export", "inlines")
 _MISSING = object()
 _SEARCH_MODES: dict[str, Literal["exact", "startswith", "contains"]] = {
     "=": "exact",
@@ -99,6 +99,7 @@ class BoundAdmin:
     filter_targets: dict[str, FieldInfo] = dataclass_field(default_factory=dict)
     fieldset_collapsed: list[bool] | None = None
     export: bool = True
+    inlines: list[Any] = dataclass_field(default_factory=list)
 
 
 def model_label(name: str) -> str:
@@ -272,7 +273,7 @@ class _Binder:
 
     def label_option(self, option: str) -> str | None:
         value = inspect.getattr_static(self.options, option)
-        if value is None or _is_method(value):
+        if value is None or is_function(value):
             return None
         if isinstance(value, str) and value.strip():
             return value.strip()
@@ -281,7 +282,7 @@ class _Binder:
 
     def export(self) -> bool:
         value = inspect.getattr_static(self.options, "export")
-        if _is_method(value):
+        if is_function(value):
             return True
         if isinstance(value, bool):
             return value
@@ -636,6 +637,10 @@ class _Binder:
 
 def _is_method(value: Any) -> bool:
     return callable(value) or isinstance(value, (staticmethod, classmethod))
+
+
+def is_function(value: Any) -> bool:
+    return inspect.isroutine(value) or isinstance(value, (staticmethod, classmethod))
 
 
 def _non_empty_str(value: Any) -> bool:

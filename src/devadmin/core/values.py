@@ -5,6 +5,7 @@ from typing import Any
 
 from devadmin.adapters.base import FieldInfo, FieldType
 
+_SURROGATES = re.compile("[\ud800-\udfff]")
 BELOW_MIN = "below_min"
 ABOVE_MAX = "above_max"
 TOO_MANY_DECIMAL_PLACES = "too_many_decimal_places"
@@ -120,3 +121,7 @@ def _decimal(field: FieldInfo, text: str) -> Decimal:
     if problem is not None:
         raise ValueError(f"{field.name}: {_PROBLEMS[problem]}")
     return value
+
+
+def encodable(text: str) -> str:
+    return _SURROGATES.sub("\ufffd", text)

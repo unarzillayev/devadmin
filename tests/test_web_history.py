@@ -762,7 +762,7 @@ def _error_message(page) -> str:
     return unescape(re.search(r'<section class="card error-page">.*?<p>(.*?)</p>', page.text, re.DOTALL)[1])
 
 
-@pytest.mark.parametrize("query", ["p=0", "p=000", "p=abc", "p=20002", "p=020002", "p=1&p=2", "x=1", "p=1&x=1&x=2"])
+@pytest.mark.parametrize("query", ["p=0", "p=000", "p=abc", "p=202", "p=0202", "p=1&p=2", "x=1", "p=1&x=1&x=2"])
 async def test_page_errors_read_exactly_like_the_list_page(logged_in, book, query):
     listing = await logged_in.get(f"{BOOK}/?{query}")
     history = await logged_in.get(f"{BOOK}/{book.id}/history?{query}")
@@ -772,8 +772,8 @@ async def test_page_errors_read_exactly_like_the_list_page(logged_in, book, quer
 
 
 async def test_the_last_allowed_page_is_accepted(logged_in, book):
-    assert (await logged_in.get(f"{BOOK}/{book.id}/history?p=20001")).status_code == 200
-    assert (await logged_in.get(f"{RECENT}?p=20001")).status_code == 200
+    assert (await logged_in.get(f"{BOOK}/{book.id}/history?p=201")).status_code == 200
+    assert (await logged_in.get(f"{RECENT}?p=201")).status_code == 200
 
 
 async def test_unknown_query_parameters_are_400(logged_in, book):
@@ -1177,3 +1177,190 @@ async def test_entries_written_without_link_data_render_as_before(logged_in, boo
     await adapter.history.insert(action, [change])
     text = (await logged_in.get(f"{BOOK}/{book.id}/history")).text
     assert "Older" in text and "Tags" not in text.split("<main", 1)[1].split("</main>", 1)[0]
+
+
+_BAD_JSON = {"malformed": "{not json", "empty": "", "huge": "[" + "9" * 5000 + "]"}
+
+
+@pytest.mark.parametrize("column", ["meta", "changes", "snapshot", "field_labels"])
+@pytest.mark.parametrize("bad", ["malformed", "empty", "huge"])
+async def test_an_unreadable_history_row_is_listed_as_unreadable_and_breaks_nothing(logged_in, book, adapter, column, bad):
+    from datetime import timedelta
+
+    from tortoise import connections
+
+    dialect = connections.get("default").capabilities.dialect
+    if dialect != "sqlite" and bad != "huge":
+        pytest.skip("PostgreSQL json columns refuse malformed text")
+    table, key = ("devadmin_action", "id") if column == "meta" else ("devadmin_change", "action_id")
+    placeholder = "?" if dialect == "sqlite" else "$1"
+    cast = "" if dialect == "sqlite" else "::jsonb"
+
+    async def spoil(action_id):
+        await connections.get("default").execute_query(
+            f'UPDATE "{table}" SET "{column}" = {placeholder}{cast} WHERE "{key}" = {action_id}', [_BAD_JSON[bad]]
+        )
+
+    data = {**form_of(book), "title": "Renamed"}
+    assert (await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/", data)).status_code == 303
+    (updated,) = await adapter.history.recent(0, 1)
+    await spoil(updated.action_id)
+    history = await logged_in.get(f"/dev-admin/m/models.Book/{book.id}/history")
+    assert history.status_code == 200 and "This entry could not be read." in history.text
+    assert "/revert" not in history.text
+    revert = f"/dev-admin/m/models.Book/{book.id}/history/{updated.action_id}/revert"
+    assert (await logged_in.get(revert)).status_code == 404
+    assert (await post_form(logged_in, revert, {})).status_code == 404
+    assert (await post_form(logged_in, f"/dev-admin/m/models.Book/{book.id}/delete", {})).status_code == 303
+    (deleted,) = await adapter.history.recent(0, 1)
+    await spoil(deleted.action_id)
+    recent = await logged_in.get("/dev-admin/history")
+    assert recent.status_code == 200 and recent.text.count("This entry could not be read.") == 2
+    assert "/restore" not in recent.text
+    assert (await logged_in.get("/dev-admin/")).status_code == 200
+    history = await logged_in.get(f"/dev-admin/m/models.Book/{book.id}/history")
+    assert history.status_code == 200 and history.text.count("This entry could not be read.") == 2
+    assert "/revert" not in history.text and "/restore" not in history.text
+    restore = f"/dev-admin/m/models.Book/{book.id}/history/{deleted.action_id}/restore"
+    assert (await logged_in.get(restore)).status_code == 404
+    assert (await post_form(logged_in, restore, {})).status_code == 404
+    entries = await adapter.history.recent(0, 10)
+    assert all(entry.unreadable for entry in entries[:2])
+    assert await adapter.history.purge(datetime.now(UTC) + timedelta(days=1)) >= 2
+    assert await adapter.history.recent(0, 10) == []
+
+
+async def test_recent_actions_offers_no_restore_on_an_unreadable_entry_beside_a_readable_one(logged_in, adapter):
+    from tortoise import connections
+
+    async def deleted():
+        action = ActionRecord(
+            actor_id=None, actor_repr="system", kind="delete", summary="", source="panel", ip=None, meta={}
+        )
+        change = ChangeRecord(
+            model_key="models.Tag",
+            object_pk="9999",
+            object_repr="Gone",
+            op="delete",
+            changes={},
+            snapshot={"id": 9999, "name": "Gone"},
+            field_labels={"id": {"label": "Id", "type": "int"}, "name": {"label": "Name", "type": "str"}},
+        )
+        await adapter.history.insert(action, [change])
+        (entry,) = await adapter.history.recent(0, 1)
+        return entry.action_id
+
+    spoiled, readable = await deleted(), await deleted()
+    dialect = connections.get("default").capabilities.dialect
+    placeholder, cast = ("?", "") if dialect == "sqlite" else ("$1", "::jsonb")
+    await connections.get("default").execute_query(
+        f'UPDATE "devadmin_change" SET "snapshot" = {placeholder}{cast} WHERE "action_id" = {spoiled}',
+        ["[" + "9" * 5000 + "]"],
+    )
+    recent = (await logged_in.get("/dev-admin/history")).text
+    assert f"/history/{readable}/restore" in recent
+    assert f"/history/{spoiled}/restore" not in recent
+    assert recent.count("This entry could not be read.") == 1
+
+
+async def _insert_meta(adapter, changes, meta, kind="update", source="panel"):
+    action = ActionRecord(actor_id=None, actor_repr="system", kind=kind, summary="", source=source, ip=None, meta=meta)
+    return await adapter.history.insert(action, changes)
+
+
+async def test_recent_actions_and_home_read_few_rows_of_an_action_with_thousands_of_changes(logged_in, adapter, count_queries):
+    await _insert(adapter, [_stored("models.Book", number, f"Book {number}") for number in range(1, 5001)], summary="huge")
+    with count_queries() as counter:
+        page = await logged_in.get(RECENT)
+    [entry] = entries_of(page)
+    assert len(entry["lines"]) == 20 and entry["change-more"] == "and 4980 more"
+    assert counter.rows < 100
+    with count_queries() as counter:
+        home = await logged_in.get("/dev-admin/")
+    assert "and 4997 more" in home.text and "Book 3<" in home.text and "Book 4<" not in home.text
+    assert counter.rows < 100
+
+
+async def test_recent_actions_count_the_inline_marker_beyond_the_shown_lines(logged_in, adapter, author):
+    meta = {"inline": {"model": "models.Author", "pk": str(author.id)}}
+    marker = ChangeRecord("models.Author", str(author.id), "Leo", "update", {}, {}, {})
+    books = [_stored("models.Book", number, f"Book {number}") for number in range(1, 41)]
+    await _insert_meta(adapter, [*books, marker], meta)
+    [entry] = entries_of(await logged_in.get(RECENT))
+    assert len(entry["lines"]) == 20 and entry["change-more"] == "and 20 more"
+    home = await logged_in.get("/dev-admin/")
+    assert "and 37 more" in home.text
+
+
+async def test_recent_actions_offer_no_restore_for_an_object_deleted_twice_beyond_the_shown_lines(logged_in, adapter):
+    def gone(pk, op="delete"):
+        return ChangeRecord(
+            model_key="models.Tag", object_pk=str(pk), object_repr=f"Gone {pk}", op=op, changes={},
+            snapshot={"id": pk, "name": f"Gone {pk}"},
+            field_labels={"id": {"label": "Id", "type": "int"}, "name": {"label": "Name", "type": "str"}},
+        )
+
+    changes = [gone(9001), gone(9002), gone(9003), *[_stored("models.Book", n) for n in range(1, 40)], gone(9002)]
+    action_id = await _insert_meta(adapter, changes, {}, kind="delete")
+    page = (await logged_in.get(RECENT)).text
+    assert f"/m/models.Tag/9001/history/{action_id}/restore" in page
+    assert f"/m/models.Tag/9003/history/{action_id}/restore" in page
+    assert f"/m/models.Tag/9002/history/{action_id}/restore" not in page
+
+
+async def test_the_history_of_a_parent_reads_its_inline_saves_in_a_fixed_number_of_queries(logged_in, adapter, author, count_queries):
+    meta = {"inline": {"model": "models.Author", "pk": str(author.id)}}
+    marker = ChangeRecord("models.Author", str(author.id), "Leo", "update", {}, {}, {})
+
+    async def save(size):
+        books = [_stored("models.Book", 1000 + number, f"Book {number}") for number in range(size)]
+        await _insert_meta(adapter, [*books, marker], meta)
+
+    await save(300)
+    with count_queries() as one:
+        await logged_in.get(f"{AUTHOR}/{author.id}/history")
+    for size in (2, 25, 300, 300):
+        await save(size)
+    with count_queries() as five:
+        page = await logged_in.get(f"{AUTHOR}/{author.id}/history")
+    entries = entries_of(page)
+    assert [len(entry["lines"]) for entry in entries] == [20, 20, 20, 2, 20]
+    assert [entry.get("change-more") for entry in entries] == ["and 280 more", "and 280 more", "and 5 more", None, "and 280 more"]
+    assert five.count == one.count and five.rows < 200
+
+
+async def test_the_revert_page_reads_only_the_change_of_its_object(logged_in, adapter, book, count_queries):
+    changes = [_stored("models.Book", 100000 + number) for number in range(1500)]
+    action_id = await _insert(adapter, [*changes, _stored("models.Book", book.id, changes={"title": {"old": "Before", "new": book.title}})])
+    with count_queries() as counter:
+        page = await logged_in.get(f"{BOOK}/{book.id}/history/{action_id}/revert")
+    assert page.status_code == 200 and "Before" in page.text
+    assert counter.rows < 50
+
+
+async def test_the_revert_page_still_refuses_an_object_changed_twice_by_the_action(logged_in, adapter, book):
+    twice = [_stored("models.Book", book.id), *[_stored("models.Book", 100000 + n) for n in range(30)], _stored("models.Book", book.id)]
+    action_id = await _insert(adapter, twice)
+    assert (await logged_in.get(f"{BOOK}/{book.id}/history/{action_id}/revert")).status_code == 404
+
+
+async def test_the_restore_page_refuses_an_action_larger_than_it_can_read(make_logged_in, adapter, count_queries):
+    client = make_logged_in(max_cascade_rows=1)
+
+    def gone(pk):
+        return ChangeRecord(
+            model_key="models.Tag", object_pk=str(pk), object_repr=f"Gone {pk}", op="delete", changes={},
+            snapshot={"id": pk, "name": f"Gone {pk}"},
+            field_labels={"id": {"label": "Id", "type": "int"}, "name": {"label": "Name", "type": "str"}},
+        )
+
+    small = await _insert_meta(client.devadmin.config.adapter, [gone(n) for n in range(1, 1002)], {}, kind="delete", source="code")
+    large = await _insert_meta(client.devadmin.config.adapter, [gone(n) for n in range(1, 1003)], {}, kind="delete", source="code")
+    assert (await client.get(f"/dev-admin/m/models.Tag/1/history/{small}/restore")).status_code == 200
+    with count_queries() as counter:
+        page = await client.get(f"/dev-admin/m/models.Tag/1/history/{large}/restore")
+    assert page.status_code == 400
+    assert "That action changed 1002 rows, more than the 1001 a restore can handle here" in unescape(page.text)
+    assert counter.rows < 20
+    posted = await post_form(client, f"/dev-admin/m/models.Tag/1/history/{large}/restore", {"_related": "1"})
+    assert posted.status_code == 400 and "more than the 1001" in unescape(posted.text)

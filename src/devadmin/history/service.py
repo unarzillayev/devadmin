@@ -1,16 +1,16 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from devadmin.adapters.base import Adapter, FieldInfo, FieldType, Filter, ModelInfo, Query
 from devadmin.history.diff import build_change
-from devadmin.history.encoding import safe_text
+from devadmin.history.encoding import copy_tree, safe_text
 from devadmin.history.records import ACTION_KINDS, ACTION_SOURCES, ActionRecord, ChangeRecord
 
 SYSTEM_ACTOR = "system"
+RESERVED_META = frozenset({"inline", "selected", "links_unrecorded", "revert", "restore"})
 
 
 @dataclass(frozen=True)
@@ -60,15 +60,25 @@ class ActionCollector:
     def __init__(self, history: "History") -> None:
         self.history = history
         self.closed = False
+        self.meta: dict[str, Any] = {}
         self._items: list[_Pending | ChangeRecord] = []
+        self._built: list[ChangeRecord] | None = None
         self._open: dict[tuple[str, str], _Pending] = {}
 
     async def record_create(self, obj: Any, *, links: dict[str, Any] | None = None) -> None:
         self._ensure_open()
+        after = self.history.snapshot(obj)
+        self._create(obj, after, links, await self.history.adapter.fk_reprs(obj))
+
+    async def _record_creates(self, items: list[tuple[Any, dict[str, Any] | None]]) -> None:
+        self._ensure_open()
+        reprs = await self.history.adapter.fk_reprs_many([obj for obj, _ in items])
+        for (obj, links), fk_reprs_after in zip(items, reprs, strict=True):
+            self._create(obj, self.history.snapshot(obj), links, fk_reprs_after)
+
+    def _create(self, obj: Any, after: dict, links: dict[str, Any] | None, fk_reprs_after: dict[str, str]) -> None:
         adapter = self.history.adapter
         model = self.history._model(type(obj))
-        after = self.history.snapshot(obj)
-        fk_reprs_after = await adapter.fk_reprs(obj)
         pending = _Pending("create", model, adapter.pk_of(obj), adapter.repr_of(obj), None, after, {}, fk_reprs_after)
         pending.links_after = dict(links or {})
         self._merge(pending)
@@ -83,6 +93,25 @@ class ActionCollector:
         links_after: dict[str, Any] | None = None,
     ) -> None:
         self._ensure_open()
+        await self._update(obj, before, fk_reprs_before, links_before, links_after, None)
+
+    async def _record_updates(
+        self, items: list[tuple[Any, dict, dict[str, Any] | None, dict[str, Any] | None]]
+    ) -> None:
+        self._ensure_open()
+        reprs = await self.history.adapter.fk_reprs_many([item[0] for item in items])
+        for (obj, before, links_before, links_after), fk_reprs_after in zip(items, reprs, strict=True):
+            await self._update(obj, before, None, links_before, links_after, fk_reprs_after)
+
+    async def _update(
+        self,
+        obj: Any,
+        before: dict,
+        fk_reprs_before: dict[str, str] | None,
+        links_before: dict[str, Any] | None,
+        links_after: dict[str, Any] | None,
+        fk_reprs_after: dict[str, str] | None,
+    ) -> None:
         adapter = self.history.adapter
         model = self.history._model(type(obj))
         pk = adapter.pk_of(obj)
@@ -104,7 +133,8 @@ class ActionCollector:
         if probe is None and (model.info.key, safe_text(pk)) not in self._open:
             return
         changed = set(probe.changes) if probe is not None else set()
-        fk_reprs_after = await adapter.fk_reprs(obj)
+        if fk_reprs_after is None:
+            fk_reprs_after = await adapter.fk_reprs(obj)
         if fk_reprs_before is None:
             fk_reprs_before = await self.history._old_fk_reprs(model, before, changed)
         unchanged = {name: text for name, text in fk_reprs_after.items() if name not in changed}
@@ -141,15 +171,27 @@ class ActionCollector:
         pending.linked_from = list(linked_from or [])
         self._merge(pending)
 
+    def set_meta(self, name: str, value: Any) -> None:
+        if name in RESERVED_META:
+            raise ValueError(f"{name!r} is a meta name the panel keeps for its own actions")
+        self._set_meta(name, value)
+
+    def _set_meta(self, name: str, value: Any) -> None:
+        self._ensure_open()
+        self.meta[name] = value
+
     def add(self, change: ChangeRecord) -> None:
         self._ensure_open()
         self._items.append(change)
+        if self._built is not None:
+            self._built.append(change)
 
     def _ensure_open(self) -> None:
         if self.closed:
             raise RuntimeError("this history action has already ended")
 
     def _merge(self, pending: _Pending) -> None:
+        self._built = None
         current = self._open.get(pending.key)
         if current is None:
             self._items.append(pending)
@@ -179,6 +221,8 @@ class ActionCollector:
 
     def _absorb(self, child: "ActionCollector") -> None:
         self._ensure_open()
+        self._built = None
+        self.meta.update(child.meta)
         for item in child._items:
             if isinstance(item, ChangeRecord):
                 self._items.append(item)
@@ -186,12 +230,15 @@ class ActionCollector:
                 self._merge(item)
 
     def _records(self) -> list[ChangeRecord]:
+        if self._built is not None:
+            return list(self._built)
         records = []
         for item in self._items:
             record = item if isinstance(item, ChangeRecord) else item.build()
             if record is not None:
                 records.append(record)
-        return records
+        self._built = records
+        return list(records)
 
 
 _active: ContextVar[ActionCollector | None] = ContextVar("devadmin_history_action", default=None)
@@ -205,7 +252,7 @@ class History:
         self._models: dict[Any, _Model] = {}
 
     def snapshot(self, obj: Any) -> dict:
-        return deepcopy(self.adapter.to_dict(obj))
+        return copy_tree(self.adapter.to_dict(obj))
 
     @asynccontextmanager
     async def action(
@@ -238,6 +285,8 @@ class History:
             return
         changes = collector._records()
         if changes:
+            if collector.meta:
+                record = replace(record, meta={**record.meta, **collector.meta})
             await self.adapter.history.insert(record, changes)
 
     def _action_record(

@@ -16,7 +16,7 @@ from devadmin.core.values import parse_scalar
 
 logger = logging.getLogger("devadmin")
 
-_MAX_OFFSET = 1_000_000
+_MAX_OFFSET = 10_000
 _MAX_SEARCH_LENGTH = 200
 _MAX_SEARCH_WORDS = 10
 _QUOTE_LIMIT = 50
@@ -60,6 +60,7 @@ class PageInfo:
     approximate: int | None
     has_next: bool
     pages: int | None
+    at_least: int | None = None
 
 
 @dataclass
@@ -139,9 +140,14 @@ def _page(admin: BoundAdmin, raw: str) -> int:
 def _checked_page(page: int, per_page: int) -> int:
     if page < 1:
         raise _invalid("p", str(page), "is not a page number")
-    if (page - 1) * per_page > _MAX_OFFSET:
-        raise _invalid("p", str(page), f"starts beyond row {_MAX_OFFSET}")
+    if page > last_page(per_page):
+        reason = f"starts beyond row {_MAX_OFFSET}; narrow the search or the filters to reach later rows"
+        raise _invalid("p", str(page), reason)
     return page
+
+
+def last_page(per_page: int) -> int:
+    return _MAX_OFFSET // per_page + 1
 
 
 def _check_page(admin: BoundAdmin, page: int) -> int:
@@ -294,7 +300,7 @@ async def run_list(
     per_page = admin.list_per_page
     try:
         fetched = await adapter.query(model, query, (page - 1) * per_page, per_page + 1)
-        total, approximate = await _count(adapter, model, query, threshold)
+        total, approximate, at_least = await _count(adapter, model, query, threshold)
     except RejectedValue:
         raise BadRequest(REJECTED_VALUE) from None
     rows = fetched[:per_page]
@@ -305,16 +311,24 @@ async def run_list(
     return ListResult(
         rows=rows,
         cells=cells,
-        page=PageInfo(page, per_page, total, approximate, len(fetched) > per_page, pages),
+        page=PageInfo(
+            page, per_page, total, approximate, len(fetched) > per_page and page < last_page(per_page), pages, at_least
+        ),
     )
 
 
-async def _count(adapter: Adapter, model: Any, query: Query, threshold: int) -> tuple[int | None, int | None]:
+async def _count(
+    adapter: Adapter, model: Any, query: Query, threshold: int
+) -> tuple[int | None, int | None, int | None]:
     if not query.filters and not query.search:
         estimate = await adapter.estimate_count(model)
         if estimate is not None and estimate > threshold:
-            return None, estimate
-    return await adapter.count(model, query), None
+            return None, estimate, None
+        return await adapter.count(model, query), None, None
+    found = await adapter.count_up_to(model, query, threshold + 1)
+    if found > threshold:
+        return None, None, threshold
+    return found, None, None
 
 
 _Reader = Callable[[Adapter, Any], Awaitable[Cell]]

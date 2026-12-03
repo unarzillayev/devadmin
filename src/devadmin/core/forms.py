@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 from devadmin.adapters.base import FieldInfo, FieldType
 from devadmin.core.binding import BoundAdmin
+from devadmin.history.encoding import DEPTH_LIMIT, depth_exceeds
 from devadmin.core.values import (
     ABOVE_MAX,
     BELOW_MIN,
@@ -18,6 +19,7 @@ from devadmin.core.values import (
     TOO_LARGE,
     TOO_MANY_DECIMAL_PLACES,
     decimal_problem,
+    encodable,
     integer_problem,
     whole_number,
 )
@@ -26,6 +28,7 @@ MAX_VALUE_LENGTH = 1_000_000
 REQUIRED = "This field is required."
 INVALID_CHOICE = "Not a valid choice."
 INVALID_JSON = "Enter valid JSON."
+TOO_DEEP_JSON = f"JSON nested more than {DEPTH_LIMIT} levels deep cannot be saved."
 BLANK_OPTION = ("", "---------")
 
 _INTEGER = re.compile(r"-?[0-9]+")
@@ -215,8 +218,12 @@ def _json_strings_valid(value: Any) -> bool:
 def _json(field: FieldInfo, text: str) -> Any:
     try:
         value = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        raise ValueError(TOO_DEEP_JSON) from None
+    except ValueError:
         raise ValueError(INVALID_JSON) from None
+    if depth_exceeds(value):
+        raise ValueError(TOO_DEEP_JSON)
     if not _json_strings_valid(value):
         raise ValueError(INVALID_JSON)
     if value is None:
@@ -406,7 +413,7 @@ def _line_endings(text: str) -> str:
 
 
 def _unchanged(info: FieldInfo, submitted: str, initial: str, zone: tzinfo) -> bool:
-    if _line_endings(submitted) == _line_endings(initial):
+    if _line_endings(submitted) in (_line_endings(initial), _line_endings(encodable(initial))):
         return True
     try:
         initial_value = parse_field(info, initial, zone)
@@ -415,6 +422,26 @@ def _unchanged(info: FieldInfo, submitted: str, initial: str, zone: tzinfo) -> b
         return _same_value(info, parse_field(info, submitted, zone), initial_value)
     except ValueError:
         return False
+
+
+def untouched(
+    fields: list[FormField],
+    submitted: Mapping[str, Any],
+    initial: Mapping[str, str],
+    zone: tzinfo = UTC,
+    zones: Mapping[str, tzinfo] | None = None,
+) -> bool:
+    for field in fields:
+        if field.readonly or field.widget == "links":
+            continue
+        name = field.info.name
+        raw = submitted.get(name)
+        if raw is not None and not isinstance(raw, str):
+            return False
+        text = ("on" if raw else "") if field.widget == "checkbox" else (raw or "")
+        if not _unchanged(field.info, text, initial.get(name, ""), (zones or {}).get(name, zone)):
+            return False
+    return True
 
 
 def parse_form(
@@ -490,9 +517,11 @@ UNREADABLE = "The stored value cannot be read."
 
 
 def stored_text(info: FieldInfo, stored: Any) -> str:
+    if depth_exceeds(stored):
+        raise ValueError(UNREADABLE)
     try:
         return _stored_text(info, stored)
-    except (ValueError, TypeError, ArithmeticError, OverflowError):
+    except (ValueError, TypeError, ArithmeticError, OverflowError, RecursionError):
         raise ValueError(UNREADABLE) from None
 
 

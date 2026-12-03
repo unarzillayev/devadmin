@@ -7,10 +7,13 @@ from typing import Any
 
 from devadmin.adapters.base import FieldInfo
 from devadmin.history.diff import CHANGED
-from devadmin.history.encoding import SENSITIVE, link_keys, safe_text
+from devadmin.history.encoding import SENSITIVE, link_keys, safe_text, unrecorded_kind
 from devadmin.history.records import ChangeRecord
 
 EMPTY = "-"
+TOO_DEEP_TEXT = "(nested too deep to record)"
+NON_FINITE_TEXT = "(holds NaN or Infinity; not recorded)"
+_UNRECORDED_TEXTS = {"too_deep": TOO_DEEP_TEXT, "non_finite": NON_FINITE_TEXT}
 PLACEHOLDER = "\ufffd"
 _LINE_BREAKING = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\ufeff\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 _INVISIBLE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\ufeff\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
@@ -57,6 +60,10 @@ def _rows(change: Any, current_fields: list[FieldInfo], zone: tzinfo) -> list[Di
 
 def _row(name: Any, stored: Any, label_entry: Any, is_snapshot: bool, removed: bool, zone: tzinfo) -> DiffRow:
     label, kind, marked = _label(name, label_entry)
+
+    def _display(value: Any, kind: str | None, zone: tzinfo) -> str:
+        return shown_value(value, kind, zone, label_entry)
+
     if kind == "m2m" and not marked and stored not in (SENSITIVE, CHANGED):
         return _link_row(label, stored, is_snapshot, removed)
     if is_snapshot:
@@ -127,6 +134,16 @@ def _label(name: Any, entry: Any) -> tuple[str, str | None, bool]:
         kind if isinstance(kind, str) else None,
         entry.get("sensitive") is True,
     )
+
+
+def unrecorded_text(value: Any, label_entry: Any = None) -> str | None:
+    kind = unrecorded_kind(value, label_entry)
+    return _UNRECORDED_TEXTS[kind] if kind is not None else None
+
+
+def shown_value(value: Any, kind: str | None, zone: tzinfo = UTC, label_entry: Any = None) -> str:
+    text = unrecorded_text(value, label_entry)
+    return text if text is not None else display_value(value, kind, zone)
 
 
 def display_value(value: Any, kind: str | None, zone: tzinfo = UTC) -> str:

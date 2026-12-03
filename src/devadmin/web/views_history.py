@@ -12,7 +12,7 @@ from devadmin.adapters.base import Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
 from devadmin.core.listing import BadRequest, minute_text, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
-from devadmin.history.records import ChangeRecord, HistoryEntry
+from devadmin.history.records import ChangeRecord, HistoryEntry, related_only
 from devadmin.history.render import DiffRow, linked_from_rows, printable_line, render_change
 from devadmin.web.deps import ctx_of, get_admin, parse_key, render, url
 from devadmin.web.links import LinkNames, object_dependent
@@ -76,6 +76,7 @@ class EntryView:
     more: int
     action_id: int = 0
     ref_link: str | None = None
+    unreadable: bool = False
 
 
 def _quote(value: str) -> str:
@@ -171,6 +172,7 @@ def _entry(
         more=more,
         action_id=entry.action_id,
         ref_link=ref_link,
+        unreadable=entry.unreadable,
     )
 
 
@@ -196,7 +198,14 @@ def single_change(entry: HistoryEntry, key: str, object_pk: str, op: str) -> Cha
         for change in entry.changes
         if change.model_key == key and change.object_pk == object_pk and change.op == op
     ]
-    return found[0] if len(found) == 1 else None
+    if len(found) != 1 or (key, object_pk, op) in entry.repeated:
+        return None
+    return found[0]
+
+
+def shown_total(entry: HistoryEntry) -> int:
+    total = len(entry.changes) if entry.total is None else entry.total
+    return total - sum(1 for change in entry.changes if related_only(change))
 
 
 def own_save(admin: BoundAdmin) -> bool:
@@ -212,7 +221,7 @@ def may_restore(request: Request, admin: BoundAdmin | None) -> bool:
 def _undo_link(
     request: Request, entry: HistoryEntry, change: ChangeRecord, key: str, pk: Any, revert: bool, restore: bool
 ) -> tuple[str, str | None]:
-    if single_change(entry, change.model_key, change.object_pk, change.op) is not change:
+    if entry.unreadable or single_change(entry, change.model_key, change.object_pk, change.op) is not change:
         return "", None
     if change.op == "update" and revert:
         return "Revert", url(request, "m", key, pk, "history", entry.action_id, "revert")
@@ -282,16 +291,22 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
     by_name = {info.name: info for info in admin.fields}
     await names.prepare([(change, by_name) for entry in entries for change in entry.changes])
     views = []
+    visible = _Visible(request)
+    inline_ids = [entry.action_id for entry in entries if inline_of(entry, key, object_pk)]
+    saves = await ctx.adapter.history.actions(inline_ids, CHANGE_LINES + 1, skip=(key, object_pk))
+    related = {save.action_id: save for save in saves}
     for entry in entries:
         changes = [
             _change_view(
                 entry, change, admin, zone, names, _undo_link(request, entry, change, key, pk, revert, restore)
             )
             for change in entry.changes
+            if not related_only(change)
         ]
+        lines, more = _related_lines(request, related.get(entry.action_id), visible)
         undo = undo_reference(entry)
         ref_link = f"#action-{undo[1]}" if undo is not None and undo[1] in shown else None
-        views.append(_entry(entry, changes, [], 0, zone, ref_link=ref_link))
+        views.append(_entry(entry, changes, lines, more, zone, ref_link=ref_link))
     stored_reprs = [change.object_repr for entry in entries for change in entry.changes if change.object_repr]
     object_text = _live_text(request, admin, obj) if state == LOADED else None
     if object_text is None:
@@ -310,6 +325,25 @@ async def history_page(request: Request, key: str, raw_pk: str) -> Response:
         zone=ctx.site.zone_name,
         **_pages(request, page, len(found) > PER_PAGE, "m", key, pk, "history"),
     )
+
+
+def inline_of(entry: HistoryEntry, key: str, object_pk: str) -> bool:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    marker = meta.get("inline")
+    return (
+        entry.source == "panel"
+        and isinstance(marker, dict)
+        and marker.get("model") == key
+        and marker.get("pk") == object_pk
+    )
+
+
+def _related_lines(request: Request, save: HistoryEntry | None, visible: "_Visible") -> tuple[list[ChangeLine], int]:
+    if save is None:
+        return [], 0
+    related = [change for change in save.changes if not related_only(change)]
+    lines = [_line(request, save, change, visible, set()) for change in related[:CHANGE_LINES]]
+    return lines, max(shown_total(save) - CHANGE_LINES, 0)
 
 
 class _Visible:
@@ -340,7 +374,8 @@ def _line(
     text = printable_line(change.object_repr) if change.object_repr else f"#{object_pk}"
     restore_link = None
     unique = single_change(entry, change.model_key, change.object_pk, "delete") is change
-    if change.op == "delete" and unique and (change.model_key, change.object_pk) in gone:
+    restorable = change.op == "delete" and unique and not entry.unreadable
+    if restorable and (change.model_key, change.object_pk) in gone:
         restore_link = url(request, "m", change.model_key, change.object_pk, "history", entry.action_id, "restore")
     link = url(request, "m", change.model_key, change.object_pk, "history")
     return ChangeLine(op, admin.label, text, link, restore_link)
@@ -351,7 +386,9 @@ async def _gone(
 ) -> set[tuple[str, str]]:
     wanted: dict[str, list[str]] = {}
     for entry in entries:
-        for change in entry.changes[:line_limit]:
+        if entry.unreadable:
+            continue
+        for change in [change for change in entry.changes if not related_only(change)][:line_limit]:
             if change.op != "delete" or not isinstance(change.model_key, str) or not isinstance(change.object_pk, str):
                 continue
             if may_restore(request, visible(change.model_key)):
@@ -427,16 +464,17 @@ async def _recent_views(
     gone = await _gone(request, entries, line_limit, visible) if restore_links else set()
     views = []
     for entry in entries:
-        lines = [_line(request, entry, change, visible, gone) for change in entry.changes[:line_limit]]
+        shown = [change for change in entry.changes if not related_only(change)]
+        lines = [_line(request, entry, change, visible, gone) for change in shown[:line_limit]]
         summary = None
         if entry.kind == "export" and entry.source == "panel":
             summary = _export_summary(entry.meta if isinstance(entry.meta, dict) else {}, visible)
-        views.append(_entry(entry, [], lines, max(len(entry.changes) - line_limit, 0), zone, summary))
+        views.append(_entry(entry, [], lines, max(shown_total(entry) - line_limit, 0), zone, summary))
     return views
 
 
 async def recent_entries(request: Request, limit: int) -> list[Any]:
-    found = await ctx_of(request).adapter.history.recent(0, limit)
+    found = await ctx_of(request).adapter.history.recent(0, limit, per_action=HOME_CHANGE_LINES + 1)
     return await _recent_views(request, found, HOME_CHANGE_LINES)
 
 
@@ -444,7 +482,7 @@ async def recent_entries(request: Request, limit: int) -> list[Any]:
 async def recent_page(request: Request) -> Response:
     ctx = ctx_of(request)
     page = page_number(request)
-    found = await ctx.adapter.history.recent((page - 1) * PER_PAGE, PER_PAGE + 1)
+    found = await ctx.adapter.history.recent((page - 1) * PER_PAGE, PER_PAGE + 1, per_action=CHANGE_LINES + 1)
     views = await _recent_views(request, found[:PER_PAGE], CHANGE_LINES, restore_links=True)
     return render(
         request,

@@ -167,18 +167,18 @@ def test_search_is_stripped(site):
     assert parse_list_params(site.get("models.Book"), {"q": "  war  "}).search == "war"
 
 
-@pytest.mark.parametrize("raw, page", [("1", 1), ("25", 25), ("20001", 20_001), ("000003", 3)])
+@pytest.mark.parametrize("raw, page", [("1", 1), ("25", 25), ("101", 101), ("000003", 3)])
 def test_page_is_a_positive_decimal_number(site, raw, page):
     assert parse_list_params(site.get("models.Book"), {"p": raw}).page == page
 
 
 async def test_pages_are_capped_by_their_offset(db, make_site, adapter, books):
     admin = admin_for(make_site, "models.Book", list_per_page=10)
-    assert parse_list_params(admin, {"p": "100001"}).page == 100_001
-    assert "'p'" in bad_request(admin, {"p": "100002"})
-    assert (await listed(admin, adapter, {"p": "100001"})).rows == []
+    assert parse_list_params(admin, {"p": "1001"}).page == 1001
+    assert "'p'" in bad_request(admin, {"p": "1002"})
+    assert (await listed(admin, adapter, {"p": "1001"})).rows == []
     with pytest.raises(BadRequest) as caught:
-        await run_list(admin, adapter, ListParams("", 100_002, [], {}), None, THRESHOLD)
+        await run_list(admin, adapter, ListParams("", 1002, [], {}), None, THRESHOLD)
     assert "'p'" in str(caught.value)
     with pytest.raises(BadRequest):
         await run_list(admin, adapter, ListParams("", 0, [], {}), None, THRESHOLD)
@@ -540,12 +540,26 @@ async def test_paging_fetches_one_extra_row(db, make_site, adapter, shelf, monke
 async def test_counting_rule(db, site, adapter, books, monkeypatch, estimate, query_string, total, approximate, estimated):
     monkeypatch.setattr(adapter, "estimate_count", AsyncMock(return_value=estimate))
     monkeypatch.setattr(adapter, "count", AsyncMock(wraps=adapter.count))
+    monkeypatch.setattr(adapter, "count_up_to", AsyncMock(wraps=adapter.count_up_to))
     admin = site.get("models.Book")
     result = await listed(admin, adapter, query_string)
     assert result.page.total == total and result.page.approximate == approximate
     assert result.page.pages == (None if total is None else 1)
     assert adapter.estimate_count.await_count == (1 if estimated else 0)
-    assert adapter.count.await_count == (0 if total is None else 1)
+    assert adapter.count.await_count == (1 if estimated and total is not None else 0)
+    assert adapter.count_up_to.await_count == (0 if estimated else 1)
+    if not estimated:
+        assert adapter.count_up_to.await_args.args[2] == THRESHOLD + 1
+
+
+async def test_a_search_or_filter_counts_at_most_the_threshold(db, make_site, adapter, shelf, monkeypatch):
+    monkeypatch.setattr(adapter, "count", AsyncMock(side_effect=AssertionError("full count")))
+    admin = admin_for(make_site, "models.Book", list_per_page=10)
+    result = await listed(admin, adapter, {"q": "shelf"}, threshold=20)
+    assert result.page.total is None and result.page.approximate is None and result.page.at_least == 20
+    assert result.page.pages is None and result.page.has_next and len(result.rows) == 10
+    exact = await listed(admin, adapter, {"q": "shelf"}, threshold=len(await Book.all()))
+    assert exact.page.total == len(await Book.all()) and exact.page.at_least is None
 
 
 async def test_an_estimate_above_the_threshold_skips_the_count(db, site, adapter, books, monkeypatch):
@@ -909,14 +923,14 @@ async def test_a_value_rejected_by_a_host_validator_is_a_bad_request(db, make_si
 async def test_a_rejected_value_from_count_is_a_bad_request(db, site, adapter, books, monkeypatch):
     from devadmin.adapters.base import RejectedValue
 
-    monkeypatch.setattr(adapter, "count", AsyncMock(side_effect=RejectedValue("rejected")))
+    monkeypatch.setattr(adapter, "count_up_to", AsyncMock(side_effect=RejectedValue("rejected")))
     admin = site.get("models.Book")
     with pytest.raises(BadRequest) as caught:
         await run_list(admin, adapter, parse_list_params(admin, {"q": "War"}), None, THRESHOLD)
     assert str(caught.value) == "invalid filter or search value"
 
 
-@pytest.mark.parametrize("method", ["query", "count"])
+@pytest.mark.parametrize("method", ["query", "count_up_to"])
 async def test_a_plain_value_error_from_the_adapter_is_not_a_bad_request(db, site, adapter, books, monkeypatch, method):
     monkeypatch.setattr(adapter, method, AsyncMock(side_effect=ValueError("unknown field 'nope' in path 'nope'")))
     admin = site.get("models.Book")
@@ -942,14 +956,14 @@ async def test_a_stored_value_the_field_cannot_read_is_not_a_bad_request(db, sit
     assert not isinstance(caught.value, BadRequest)
 
 
-@pytest.mark.parametrize("raw, page", [("", 1), ("1", 1), ("25", 25), ("20001", 20_001), ("000003", 3), ("100001", 100_001)])
+@pytest.mark.parametrize("raw, page", [("", 1), ("1", 1), ("25", 25), ("201", 201), ("000003", 3), ("1001", 1001)])
 def test_parse_page_reads_what_the_list_page_reads(site, raw, page):
     from devadmin.core.listing import _page, parse_page
 
     assert parse_page(raw, 10) == page == _page(admin_for_per_page(site, 10), raw)
 
 
-@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "abc", " 2", "2 ", "+2", "100002", "1000001", "1e3", "２", "9" * 5000])
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "abc", " 2", "2 ", "+2", "1002", "100001", "1e3", "２", "9" * 5000])
 def test_parse_page_rejects_what_the_list_page_rejects(site, raw):
     from devadmin.core.listing import _page, parse_page
 
@@ -964,9 +978,12 @@ def test_parse_page_rejects_what_the_list_page_rejects(site, raw):
 def test_parse_page_caps_by_the_given_page_size():
     from devadmin.core.listing import parse_page
 
-    assert parse_page("20001", 50) == 20_001
-    with pytest.raises(BadRequest, match="starts beyond row 1000000"):
-        parse_page("20002", 50)
+    assert parse_page("201", 50) == 201
+    with pytest.raises(BadRequest) as caught:
+        parse_page("202", 50)
+    assert str(caught.value) == (
+        "parameter 'p': '202' starts beyond row 10000; narrow the search or the filters to reach later rows"
+    )
 
 
 def admin_for_per_page(site, per_page):
@@ -1031,3 +1048,12 @@ def test_a_date_time_that_overflows_in_utc_too_keeps_its_own_offset():
     assert display_text(datetime.max.replace(tzinfo=UTC), None, ZoneInfo("Asia/Tashkent"), iso=True) == (
         "9999-12-31T23:59:59.999999+00:00"
     )
+
+
+async def test_the_last_page_that_can_be_opened_has_no_next_page(db, make_site, adapter, shelf, monkeypatch):
+    monkeypatch.setattr("devadmin.core.listing._MAX_OFFSET", 10)
+    admin = admin_for(make_site, "models.Book", list_per_page=10)
+    assert (await listed(admin, adapter, {"p": "1"})).page.has_next
+    last = await listed(admin, adapter, {"p": "2"})
+    assert len(last.rows) == 10 and not last.page.has_next
+    assert "starts beyond row 10" in bad_request(admin, {"p": "3"})

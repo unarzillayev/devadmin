@@ -329,7 +329,7 @@ def test_parse_values(kind, raw, expected):
     (FieldType.DATETIME, "2026-12-01 10:30", "Enter a valid date and time."),
     (FieldType.DATETIME, "2026-13-01T10:30", "Enter a valid date and time."),
     (FieldType.JSON, "NaN", "Enter valid JSON."),
-    (FieldType.JSON, "[" * 100000, "Enter valid JSON."),
+    (FieldType.JSON, "[" * 100000, "JSON nested more than 100 levels deep cannot be saved."),
     (FieldType.JSON, "null", "This field is required."),
     (FieldType.JSON, "  ", "This field is required."),
     (FieldType.UUID, "not-a-uuid", "Enter a valid UUID."),
@@ -1122,3 +1122,17 @@ def test_field_zones_follow_the_defaults_of_a_new_object():
     late = dataclasses.replace(info("f", FieldType.DATETIME, has_default=True), default=datetime.max.replace(tzinfo=UTC))
     form = [editable(late, is_new=True), editable(info("g", FieldType.STR), is_new=True)]
     assert field_zones(form, {}, TASHKENT) == {"f": UTC, "g": TASHKENT}
+
+
+def test_a_stored_json_value_too_deep_to_write_as_text_is_unreadable_not_a_crash():
+    from devadmin.adapters.base import FieldInfo, FieldType
+    from devadmin.core.forms import UNREADABLE, stored_text, stored_value
+
+    info = FieldInfo("meta", "Meta", FieldType.JSON, True, False, False, True, None, None, False, None, "meta")
+    value: list = []
+    for _ in range(5000):
+        value = [value]
+    with pytest.raises(ValueError, match=UNREADABLE):
+        stored_text(info, value)
+    with pytest.raises(ValueError):
+        stored_value(info, value)

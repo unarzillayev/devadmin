@@ -7,10 +7,11 @@
 <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"attributesToSettle":["class","width","height"],"allowScriptTags":false,"historyCacheSize":0,"refreshOnHistoryMiss":true,"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}]}'>
 {% if signed_in %}<meta name="csrf-token" content="{{ csrf }}">
 {% endif %}<title>{% block title %}{% endblock %} · {{ config.title }}</title>
-<link rel="stylesheet" href="{{ url('static', 'devadmin.css') }}">
-<script src="{{ url('static', 'htmx.min.js') }}" defer></script>
-<script src="{{ url('static', 'devadmin.js') }}" defer></script>
-<script src="{{ url('static', 'autocomplete.js') }}" defer></script>
+<meta name="devadmin-assets" content="{{ assets }}">
+<link rel="stylesheet" href="{{ url('static', 'devadmin.css') }}?v={{ assets }}">
+<script src="{{ url('static', 'htmx.min.js') }}?v={{ assets }}" defer></script>
+<script src="{{ url('static', 'devadmin.js') }}?v={{ assets }}" defer></script>
+<script src="{{ url('static', 'autocomplete.js') }}?v={{ assets }}" defer></script>
 </head>
 <body hx-boost="true">
 {% if signed_in %}

@@ -8,6 +8,7 @@ from tortoise import Tortoise, fields
 from tortoise.fields.base import Field
 from tortoise.fields.data import CharEnumFieldInstance, CharField, IntEnumFieldInstance
 from tortoise.fields.relational import ForeignKeyFieldInstance, ManyToManyFieldInstance
+from tortoise.indexes import Index
 from tortoise.models import Model
 
 from devadmin.adapters.base import FieldInfo, FieldType, ModelInfo, Relation
@@ -207,3 +208,33 @@ def repr_of(obj: Model) -> str:
     if type(obj).__str__ is Model.__str__:
         return _naming_value(obj) or f"{type(obj).__name__} #{obj.pk}"
     return str(obj)
+
+
+def indexed(model: type[Model], name: str) -> bool:
+    fields = model._meta.fields_map
+    field = fields.get(name)
+    if field is None:
+        return True
+    source = getattr(field, "source_field", None) or name
+    stored = fields.get(source, field)
+    if any(item.pk or item.unique or item.index for item in (field, stored)):
+        return True
+    names = {name, source, model._meta.fields_db_projection.get(source, source)}
+    for entry in (*(model._meta.indexes or ()), *(model._meta.unique_together or ())):
+        first = _first_column(entry)
+        if first is None:
+            continue
+        found = fields.get(first)
+        if first in names or (found is not None and getattr(found, "source_field", None) in names):
+            return True
+    return False
+
+
+def _first_column(entry: Any) -> str | None:
+    if isinstance(entry, Index):
+        return entry.fields[0] if entry.fields else None
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str):
+        return entry[0]
+    return None

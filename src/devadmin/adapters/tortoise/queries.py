@@ -5,7 +5,7 @@ from typing import Any
 from pypika_tortoise import Table
 from pypika_tortoise.functions import Function
 from tortoise.exceptions import OperationalError, ValidationError
-from tortoise.expressions import Q, Subquery
+from tortoise.expressions import Case, F, Q, Subquery, When
 from tortoise.fields import DecimalField
 from tortoise.models import Model
 from tortoise.queryset import QuerySet
@@ -138,6 +138,18 @@ async def count(model: type[Model], query: Query) -> int:
         raise RejectedValue(_REJECTED_FILTER_VALUE) from None
 
 
+async def count_up_to(model: type[Model], query: Query, limit: int) -> int:
+    try:
+        queryset = _filtered(model, query).limit(limit).values(model._meta.pk_attr)
+        queryset._choose_db_if_not_chosen()
+        queryset._make_query()
+        sql, params = queryset.query.get_parameterized_sql()
+        rows = await queryset._db.execute_query_dict(f'SELECT COUNT(*) AS "count" FROM ({sql}) AS "counted"', params)
+    except ValidationError:
+        raise RejectedValue(_REJECTED_FILTER_VALUE) from None
+    return int(rows[0]["count"])
+
+
 async def estimate_count(model: type[Model]) -> int | None:
     connection = model._meta.db
     if connection.capabilities.dialect != "postgres":
@@ -267,16 +279,78 @@ async def restore(model: type[Model], data: dict[str, Any]) -> Any:
     return obj
 
 
-async def set_if(model: type[Model], pk: Any, field: str, expected: Any, value: Any) -> bool:
+RESTORE_BATCH = 500
+SET_BATCH = 300
+
+
+async def restore_many(model: type[Model], rows: list[dict[str, Any]]) -> None:
+    key = next(info.name for info in describe(model) if info.pk)
+    prepared = []
+    for data in rows:
+        if data.get(key) is None:
+            raise ValueError(f"restoring a {model.__name__} needs its primary key")
+        prepared.append(_attributes(model, data, allow_pk=True, restoring=True))
+    if not prepared:
+        return
+    if _runs_hooks(model):
+        objs = [await _insert(model, attributes) for attributes in prepared]
+    else:
+        objs = []
+        for attributes in prepared:
+            obj, strings, _ = _instance(model, attributes)
+            for name, (text, _) in _json_texts(obj, strings).items():
+                setattr(obj, name, text)
+            objs.append(obj)
+        await model.bulk_create(objs, batch_size=RESTORE_BATCH)
+    keys = [obj.pk for obj in objs if isinstance(obj.pk, int) and not isinstance(obj.pk, bool)]
+    if keys:
+        await _advance_key_sequence(model, max(keys))
+
+
+def _runs_hooks(model: type[Model]) -> bool:
+    if _saves_other_columns(model):
+        return True
+    post_save = model._listeners.get(Signals.post_save, {})
+    return not isinstance(post_save, Mapping) or bool(post_save.get(model))
+
+
+def _settable(model: type[Model], field: str) -> tuple[FieldInfo, str]:
     info = _fields(model).get(field)
     if info is None or info.pk or info.type in _NOT_RESTORABLE:
         raise ValueError(f"{field!r} is not a writable field of {model.__name__}")
     attribute = model._meta.fields_map[field].source_field if info.type is FieldType.FK else field
+    return info, attribute
+
+
+async def set_if(model: type[Model], pk: Any, field: str, expected: Any, value: Any) -> bool:
+    info, attribute = _settable(model, field)
     if value is None and not info.nullable:
         raise RejectedValue(f"{info.label} is required")
     condition = {f"{attribute}__isnull": True} if expected is None else {attribute: expected}
     updated = await model.filter(**{model._meta.pk_attr: pk}, **condition).update(**{attribute: value})
     return bool(updated)
+
+
+async def set_many_if(model: type[Model], field: str, expected: Any, values: list[tuple[Any, Any]]) -> list[Any]:
+    info, attribute = _settable(model, field)
+    if any(value is None for _, value in values) and not info.nullable:
+        raise RejectedValue(f"{info.label} is required")
+    condition = {f"{attribute}__isnull": True} if expected is None else {attribute: expected}
+    key = model._meta.pk_attr
+    column = model._meta.fields_map[attribute]
+    wanted = dict(values)
+    written: list[Any] = []
+    for start in range(0, len(values), SET_BATCH):
+        chunk = [pk for pk, _ in values[start : start + SET_BATCH]]
+        found = await model.filter(**{f"{key}__in": chunk}, **condition).select_for_update().values_list(key, flat=True)
+        if not found:
+            continue
+        cases = [When(**{key: pk}, then=column.to_db_value(wanted[pk], model)) for pk in found]
+        await model.filter(**{f"{key}__in": list(found)}, **condition).update(
+            **{attribute: Case(*cases, default=F(attribute))}
+        )
+        written.extend(found)
+    return written
 
 
 SEQUENCE_REFUSED = "the key sequence {name} could not be checked or moved past the restored key {key}{hint} ({reason})"
@@ -333,7 +407,7 @@ def _literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-async def _insert(model: type[Model], attributes: dict[str, tuple[str, Any]]) -> Any:
+def _instance(model: type[Model], attributes: dict[str, tuple[str, Any]]) -> tuple[Model, set[str], set[str]]:
     json_names = _json_names(model)
     strings = {name for name, (_, value) in attributes.items() if name in json_names and isinstance(value, str)}
     written = {name: value for name, (_, value) in attributes.items()}
@@ -341,6 +415,11 @@ async def _insert(model: type[Model], attributes: dict[str, tuple[str, Any]]) ->
     obj = model(**{attribute: value for name, (attribute, value) in attributes.items() if name not in strings})
     for name in strings:
         setattr(obj, name, attributes[name][1])
+    return obj, strings, json_names
+
+
+async def _insert(model: type[Model], attributes: dict[str, tuple[str, Any]]) -> Any:
+    obj, strings, json_names = _instance(model, attributes)
     await _save(obj, _json_texts(obj, strings))
     for name in json_names - attributes.keys():
         value = getattr(obj, name, None)
@@ -401,6 +480,31 @@ async def related_choices(model: type[Model], field: str, term: str, limit: int)
         queryset = queryset.filter(Q(*conditions, join_type="OR"))
     rows = await queryset.order_by(key).limit(limit)
     return [Choice(pk=getattr(row, relation.to_field), label=repr_of(row)) for row in rows]
+
+
+async def fk_reprs_many(objs: list[Model]) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = [{} for _ in objs]
+    wanted: dict[type[Model], dict[str, dict[Any, list[tuple[int, str]]]]] = {}
+    described: dict[type[Model], list[FieldInfo]] = {}
+    for index, obj in enumerate(objs):
+        model = type(obj)
+        if model not in described:
+            described[model] = [info for info in describe(model) if info.type is FieldType.FK]
+        for info in described[model]:
+            relation = model._meta.fields_map[info.name]
+            value = getattr(obj, relation.source_field)
+            if value is None:
+                continue
+            by_key = wanted.setdefault(relation.related_model, {})
+            by_key.setdefault(relation.to_field, {}).setdefault(value, []).append((index, info.name))
+    for target, by_key in wanted.items():
+        for key, users in by_key.items():
+            values = list(users)
+            for start in range(0, len(values), RESTORE_BATCH):
+                for row in await target.filter(**{f"{key}__in": values[start : start + RESTORE_BATCH]}):
+                    for index, name in users.get(getattr(row, key), []):
+                        found[index][name] = repr_of(row)
+    return found
 
 
 async def fk_reprs(obj: Model) -> dict[str, str]:

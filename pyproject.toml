@@ -1,6 +1,6 @@
 [project]
 name = "devadmin"
-version = "0.2.0"
+version = "0.3.0"
 description = "A reusable developer admin panel for FastAPI projects"
 readme = "README.md"
 license = "MIT"
@@ -35,6 +35,10 @@ tortoise = ["tortoise-orm>=0.25,<0.26"]
 
 [tool.poetry]
 packages = [{ include = "devadmin", from = "src" }]
+include = [
+    { path = "CHANGELOG.md", format = "sdist" },
+    { path = "tests", format = "sdist" },
+]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0"

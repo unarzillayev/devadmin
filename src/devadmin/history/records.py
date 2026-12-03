@@ -18,6 +18,10 @@ class ChangeRecord:
     field_labels: dict
 
 
+def related_only(change: ChangeRecord) -> bool:
+    return change.op == "update" and not change.changes
+
+
 @dataclass
 class ActionRecord:
     actor_id: str | None
@@ -39,3 +43,6 @@ class HistoryEntry:
     source: str
     changes: list[ChangeRecord]
     meta: dict = field(default_factory=dict)
+    unreadable: bool = False
+    total: int | None = None
+    repeated: frozenset[tuple[str, str, str]] = frozenset()

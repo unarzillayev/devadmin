@@ -10,6 +10,19 @@
     return meta ? meta.getAttribute("content") : null;
   }
 
+  var loadedAssets = document.querySelector('meta[name="devadmin-assets"]');
+
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    var detail = event.detail || {};
+    var verb = String((detail.requestConfig || {}).verb || "").toLowerCase();
+    var found = /<meta name="devadmin-assets" content="([0-9a-f]+)">/.exec(detail.serverResponse || "");
+    if (!loadedAssets || verb !== "get" || !found || found[1] === loadedAssets.getAttribute("content")) {
+      return;
+    }
+    detail.shouldSwap = false;
+    window.location.assign((detail.pathInfo && detail.pathInfo.finalRequestPath) || window.location.href);
+  });
+
   document.addEventListener("htmx:configRequest", function (event) {
     if (event.detail.verb === "get") {
       return;
@@ -116,6 +129,93 @@
         first.click();
       }
     }
+  });
+
+  var ROW_ATTRIBUTES = ["name", "id", "for", "aria-describedby", "data-list"];
+
+  function numberRow(row, index) {
+    var nodes = [row].concat(Array.prototype.slice.call(row.querySelectorAll("*")));
+    nodes.forEach(function (node) {
+      ROW_ATTRIBUTES.forEach(function (attribute) {
+        var value = node.getAttribute(attribute);
+        if (value && value.indexOf("__index__") !== -1) {
+          node.setAttribute(attribute, value.split("__index__").join(String(index)));
+        }
+      });
+    });
+  }
+
+  function addRow(button) {
+    var section = button.closest("[data-inline]");
+    var template = section && section.querySelector("template[data-inline-template]");
+    var total = section && section.querySelector("input[data-inline-total]");
+    var body = section && section.querySelector("tbody[data-inline-rows]");
+    if (!template || !total || !body) {
+      return;
+    }
+    var room = parseInt(button.getAttribute("data-room") || "0", 10);
+    if (room <= 0) {
+      return;
+    }
+    var index = parseInt(total.value || "0", 10);
+    var fragment = template.content.cloneNode(true);
+    var rows = Array.prototype.slice.call(fragment.querySelectorAll("tr"));
+    rows.forEach(function (row) {
+      numberRow(row, index);
+    });
+    body.appendChild(fragment);
+    total.value = String(index + 1);
+    button.setAttribute("data-room", String(room - 1));
+    var empty = section.querySelector(".inline-empty");
+    if (empty) {
+      empty.hidden = true;
+    }
+    if (room - 1 <= 0) {
+      button.hidden = true;
+      var full = section.querySelector("[data-inline-full]");
+      if (full) {
+        full.hidden = false;
+      }
+    }
+    rows.forEach(function (row) {
+      row.dispatchEvent(new CustomEvent("htmx:load", { bubbles: true, detail: { elt: row } }));
+    });
+    var first = rows.length ? rows[0].querySelector("input:not([type=hidden]), select, textarea") : null;
+    if (first) {
+      first.focus();
+    }
+  }
+
+  function revealAddButtons(root) {
+    var scope = root && root.querySelectorAll ? root : document;
+    var buttons = Array.prototype.slice.call(scope.querySelectorAll("button[data-inline-add]"));
+    if (scope.matches && scope.matches("button[data-inline-add]")) {
+      buttons.push(scope);
+    }
+    buttons.forEach(function (button) {
+      if (parseInt(button.getAttribute("data-room") || "0", 10) > 0) {
+        button.hidden = false;
+      }
+    });
+  }
+
+  document.addEventListener("click", function (event) {
+    var button = event.target && event.target.closest ? event.target.closest("button[data-inline-add]") : null;
+    if (button) {
+      event.preventDefault();
+      addRow(button);
+    }
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () {
+      revealAddButtons(document);
+    });
+  } else {
+    revealAddButtons(document);
+  }
+  document.addEventListener("htmx:load", function (event) {
+    revealAddButtons(event.detail && event.detail.elt);
   });
 
   function showCurrent() {

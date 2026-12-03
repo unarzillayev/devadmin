@@ -143,6 +143,8 @@
           if (active >= 0 && results[active]) {
             pick(results[active]);
           }
+        } else if (handlers.many) {
+          event.preventDefault();
         }
       } else if (event.key === "Escape") {
         if (!list.hidden) {
@@ -244,9 +246,28 @@
     var room = parseInt(wrapper.getAttribute("data-room") || "0", 10);
     var full = document.createElement("span");
     full.className = "hint link-note";
-    full.textContent = "No more links can be added to this field in one save; save the form first.";
+    full.textContent = "This form cannot hold more links for this field. Removing links, saving and reloading the page leaves room for more.";
     full.hidden = true;
     wrapper.appendChild(full);
+    var pending = document.createElement("span");
+    pending.className = "hint link-pending";
+    pending.setAttribute("aria-live", "polite");
+    pending.hidden = true;
+    wrapper.appendChild(pending);
+
+    function showPending() {
+      var typed = visible.value.trim();
+      if (typed !== "" && room <= 0) {
+        pending.hidden = true;
+        pending.textContent = "";
+        full.hidden = false;
+        return;
+      }
+      pending.hidden = typed === "";
+      pending.textContent = typed === "" ? "" : "Will be added as key " + typed + " when you save, unless you pick a result.";
+    }
+
+    visible.addEventListener("input", showPending);
 
     function add(id, text) {
       var boxes = list.querySelectorAll("input[type=checkbox]");
@@ -282,9 +303,11 @@
           clearError(wrapper, visible);
         }
         visible.value = "";
+        showPending();
       },
       focus: function () {},
       restore: function () {},
+      many: true,
     });
   }
 

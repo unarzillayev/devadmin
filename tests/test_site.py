@@ -850,8 +850,14 @@ class FakeAdapter:
     def hide_from_names(self, sensitive):
         pass
 
+    def indexed(self, model, field):
+        return True
+
     async def query_keys(self, model, query, limit):
         return []
+
+    async def count_up_to(self, model, query, limit):
+        return 0
 
     async def restore(self, model, data):
         raise NotImplementedError
@@ -873,6 +879,18 @@ class FakeAdapter:
 
     async def remove_links(self, model, field, pk, targets):
         return 0
+
+    async def add_links_many(self, model, field, pairs):
+        return 0
+
+    async def restore_many(self, model, rows):
+        raise NotImplementedError
+
+    async def set_many_if(self, model, field, expected, values):
+        raise NotImplementedError
+
+    async def fk_reprs_many(self, objs):
+        return [{} for _ in objs]
 
 
 def _fake_site(overrides=None) -> Site:
@@ -1266,6 +1284,20 @@ def test_a_method_named_export_stays_a_column_and_an_action(db, make_site):
     book = make_site(overrides={"models.Book": ColumnAdmin}).get("models.Book")
     assert [c.kind for c in book.list_columns] == ["field", "method"]
     assert list(book.actions) == ["export"] and book.export is True
+
+
+def test_a_method_named_inlines_stays_a_column_and_an_action(db, make_site):
+    class ColumnAdmin(ModelAdmin):
+        list_display = ["title", "inlines"]
+        actions = ["inlines"]
+
+        @action(description="Inline elsewhere")
+        def inlines(self, request, objects=None):
+            return None
+
+    book = make_site(overrides={"models.Book": ColumnAdmin}).get("models.Book")
+    assert [c.kind for c in book.list_columns] == ["field", "method"]
+    assert list(book.actions) == ["inlines"] and book.inlines == []
 
 
 def test_the_fields_of_0_1_0_keep_their_positions():

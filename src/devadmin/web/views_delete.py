@@ -36,7 +36,7 @@ from devadmin.web.deps import (
     short_repr,
     url,
 )
-from devadmin.web.links import DeletedLinks, deleted_links
+from devadmin.web.links import DeletedLinks, LinkBudget, deleted_links
 from devadmin.web.views_list import DELETE_SELECTED, ActionChoice, available_actions, list_response, permitted
 
 logger = logging.getLogger("devadmin")
@@ -269,12 +269,14 @@ class _Deletion:
         self.models = _Models(ctx)
         self.adapter = ctx.adapter
         self.captured = DeletedLinks()
+        self.budget: LinkBudget | None = None
 
     async def capture_links(self, befores: list["_Before"], rows: list[RelatedRow]) -> None:
         keys: dict[str, list[Any]] = {self.admin.info.key: [before.pk for before in befores]}
         for row in rows:
             keys.setdefault(row.model_key, []).append(row.pk)
-        self.captured = await deleted_links(self.ctx, {key: list(dict.fromkeys(pks)) for key, pks in keys.items()})
+        rows = {key: list(dict.fromkeys(pks)) for key, pks in keys.items()}
+        self.captured = await deleted_links(self.ctx, rows, self.budget)
 
     async def record_delete(self, act: Any, info: ModelInfo, pk: Any, repr: str, raw: dict, fk_reprs: dict) -> None:
         await act.record_delete(
@@ -459,6 +461,43 @@ class _Deletion:
             blocking = [row for row in related.blocking if row.model_key != key or row.pk not in selected]
             related_count = await self.observe(act, related.cascaded + related.nulled + blocking, known)
         return gone, changed, related_count
+
+
+class Entangled(Exception):
+    pass
+
+
+class DeleteRefused(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+async def delete_alone(
+    ctx: Ctx, admin: BoundAdmin, obj: Any, request: Request, budget: LinkBudget | None = None
+) -> str:
+    deletion = _Deletion(ctx, admin, request)
+    deletion.budget = budget
+    related = await ctx.adapter.collect_related([obj], limit=ctx.config.max_cascade_rows)
+    if related.cascaded or related.nulled or related.blocking or related.truncated:
+        raise Entangled()
+    try:
+        if _custom_delete(admin):
+            key, pk, snapshot = admin.info.key, ctx.adapter.pk_of(obj), ctx.history.snapshot(obj)
+            await deletion.observed_call([obj], related, in_transaction=True)
+            now = (await deletion.models.fetch(key, [pk])).get(pk)
+            if now is None:
+                return "deleted"
+            return "changed" if deletion.models.differs(key, snapshot, ctx.adapter.to_dict(now)) else "unchanged"
+        befores = await deletion.befores([obj])
+        await deletion.capture_links(befores, [])
+        await deletion.remove(obj, 1)
+        async with deletion.action(befores) as act:
+            before = befores[0]
+            await deletion.record_delete(act, admin.info, before.pk, before.repr, before.snapshot, before.fk_reprs)
+    except _Refused as refused:
+        raise DeleteRefused(refused.message) from None
+    return "deleted"
 
 
 async def delete_objects(ctx: Ctx, admin: BoundAdmin, objs: list[Any], request: Request) -> DeleteOutcome:

@@ -802,3 +802,71 @@ async def test_one_action_is_read_with_all_its_changes(db, adapter):
     assert [(change.model_key, change.object_pk) for change in entry.changes] == [("models.Author", "1"), ("models.Book", "2")]
     assert (await adapter.history.action(other)).changes[0].object_pk == "3"
     assert await adapter.history.action(other + 1) is None
+
+
+def _bulk(count: int, op: str = "update", model_key: str = "models.Book", start: int = 1) -> list[ChangeRecord]:
+    return [_change(model_key=model_key, object_pk=str(number), op=op) for number in range(start, start + count)]
+
+
+async def test_recent_with_a_cap_reads_few_rows_of_a_large_action(db, adapter, count_queries):
+    big = await adapter.history.insert(_action(summary="big"), _bulk(5000))
+    small = await adapter.history.insert(_action(summary="small"), _bulk(3, start=9000))
+    with count_queries() as counter:
+        entries = await adapter.history.recent(0, 10, per_action=21)
+    assert [entry.action_id for entry in entries] == [small, big]
+    assert [len(entry.changes) for entry in entries] == [3, 21]
+    assert [entry.total for entry in entries] == [3, 5000]
+    assert [change.object_pk for change in entries[1].changes] == [str(number) for number in range(1, 22)]
+    assert counter.count <= 4 and counter.rows <= 2 + 3 + 21 + 2 + 5
+
+
+async def test_recent_without_a_cap_reads_every_change(db, adapter):
+    await adapter.history.insert(_action(), _bulk(30))
+    (entry,) = await adapter.history.recent(0, 10)
+    assert len(entry.changes) == 30 and entry.total is None
+
+
+async def test_a_capped_entry_knows_which_loaded_changes_repeat_beyond_the_cap(db, adapter):
+    changes = [*_bulk(3, op="delete"), *_bulk(30, start=100), *_bulk(1, op="delete", start=2)]
+    action_id = await adapter.history.insert(_action(kind="delete", source="panel"), changes)
+    (entry,) = await adapter.history.recent(0, 10, per_action=5)
+    assert entry.action_id == action_id and entry.total == 34
+    assert entry.repeated == frozenset({("models.Book", "2", "delete")})
+    (whole,) = await adapter.history.recent(0, 10)
+    assert whole.repeated == frozenset()
+
+
+async def test_a_capped_inline_save_also_reads_its_marker(db, adapter):
+    meta = {"inline": {"model": "models.Author", "pk": "7"}}
+    marker = ChangeRecord("models.Author", "7", "Leo", "update", {}, {}, {})
+    action_id = await adapter.history.insert(_action(kind="update", source="panel", meta=meta), [*_bulk(40), marker])
+    (entry,) = await adapter.history.recent(0, 10, per_action=5)
+    assert entry.action_id == action_id and entry.total == 41
+    assert [change.object_pk for change in entry.changes] == ["1", "2", "3", "4", "5", "7"]
+    assert entry.changes[-1].model_key == "models.Author"
+
+
+async def test_actions_reads_capped_entries_without_the_given_object(db, adapter, count_queries):
+    meta = {"inline": {"model": "models.Author", "pk": "7"}}
+    marker = ChangeRecord("models.Author", "7", "Leo", "update", {}, {}, {})
+    ids = [
+        await adapter.history.insert(_action(kind="update", source="panel", meta=meta), [*_bulk(size), marker])
+        for size in (2, 300, 25)
+    ]
+    with count_queries() as counter:
+        entries = await adapter.history.actions(ids, per_action=21, skip=("models.Author", "7"))
+    assert [entry.action_id for entry in entries] == sorted(ids, reverse=True)
+    assert [entry.total for entry in entries] == [25, 300, 2]
+    assert [len(entry.changes) for entry in entries] == [21, 21, 2]
+    assert all(change.model_key == "models.Book" for entry in entries for change in entry.changes)
+    assert counter.count <= 4 and counter.rows <= 3 + 3 + 44 + 5
+    assert await adapter.history.actions([], per_action=21) == []
+
+
+async def test_one_action_can_be_read_for_one_object_only(db, adapter):
+    action_id = await adapter.history.insert(_action(), [*_bulk(50), _change(object_pk="7", op="delete")])
+    entry = await adapter.history.action(action_id, only=("models.Book", "7"))
+    assert [(change.object_pk, change.op) for change in entry.changes] == [("7", "update"), ("7", "delete")]
+    assert await adapter.history.action(action_id, only=("models.Book", "nope")) is not None
+    assert await adapter.history.change_count(action_id) == 51
+    assert await adapter.history.change_count(action_id + 1) == 0

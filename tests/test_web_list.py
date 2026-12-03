@@ -1,4 +1,5 @@
 import hashlib
+from importlib import resources
 import re
 import time
 from datetime import UTC, datetime
@@ -1038,7 +1039,7 @@ async def test_htmx_is_configured_before_it_loads(logged_in):
     config = json.loads(meta[1])
     assert config["includeIndicatorStyles"] is False and config["allowEval"] is False
     assert config["allowScriptTags"] is False and "style" not in config["attributesToSettle"]
-    assert meta.start() < page.index('<script src="/dev-admin/static/htmx.min.js"')
+    assert meta.start() < page.index('<script src="/dev-admin/static/htmx.min.js?v=')
     assert not re.search(r"hx-on|hx-vals|hx-trigger|js:", page)
 
 
@@ -1253,3 +1254,60 @@ def test_merged_groups_keep_a_model_before_the_models_named_after_it():
 
     groups = [("A", [admin("OrderItem")]), ("B", [admin("Order")]), ("C", [admin("Address")]), ("D", [admin("OrderLine")])]
     assert [item.label for item in nav_groups(groups)[0][1]] == ["Address", "Order", "Order item", "Order line"]
+
+
+async def test_pages_carry_the_version_of_the_static_files(logged_in):
+    client = logged_in
+    page = await client.get("/dev-admin/")
+    version = re.search(r'<meta name="devadmin-assets" content="([0-9a-f]{16})">', page.text).group(1)
+    for name in ("devadmin.css", "htmx.min.js", "devadmin.js", "autocomplete.js"):
+        assert f'/dev-admin/static/{name}?v={version}"' in page.text
+        assert (await client.get(f"/dev-admin/static/{name}?v={version}")).status_code == 200
+
+
+def test_the_script_reloads_a_tab_whose_static_files_are_stale():
+    script = (resources.files("devadmin.web") / "static" / "devadmin.js").read_text()
+    handler = script.split('"htmx:beforeSwap"', 1)[1].split("document.addEventListener", 1)[0]
+    assert 'meta name="devadmin-assets"' in handler and 'verb !== "get"' in handler
+    assert "shouldSwap = false" in handler and "window.location.assign" in handler
+
+
+async def test_a_search_above_the_count_threshold_shows_more_than_n_rows(make_logged_in, author_with_30_books, count_queries):
+    class PagedBookAdmin(BookAdmin):
+        list_per_page = 10
+        search_fields = ["title"]
+
+    client = make_logged_in(overrides={"models.Book": PagedBookAdmin}, exact_count_threshold=12)
+    with count_queries() as counter:
+        page = await client.get("/dev-admin/m/models.Book/?q=book&p=2")
+    nav = re.search(r'<nav class="pagination".*?</nav>', page.text, re.S)[0]
+    assert "more than 12 rows" in nav and 'aria-current="page"' not in nav
+    assert 'rel="prev"' in nav and 'rel="next"' in nav
+    assert any("LIMIT" in statement.upper() and "COUNT" in statement.upper() for statement in counter.statements)
+    exact = await make_logged_in(overrides={"models.Book": PagedBookAdmin}, exact_count_threshold=30).get("/dev-admin/m/models.Book/?q=book")
+    assert "30 rows" in exact.text
+
+
+def test_page_links_stop_at_the_last_page_that_can_be_opened():
+    from devadmin.web.views_list import page_numbers
+
+    assert page_numbers(1, 50_000, 201) == [1, 2, 3, None, 201]
+    assert page_numbers(200, 50_000, 201) == [1, None, 198, 199, 200, 201]
+    assert page_numbers(1, 3, 201) == [1, 2, 3]
+
+
+async def test_the_last_page_that_can_be_opened_has_no_next_link(make_logged_in, author_with_30_books, adapter, monkeypatch):
+    async def estimate(model):
+        return 240_000
+
+    monkeypatch.setattr(adapter, "estimate_count", estimate)
+
+    class PagedBookAdmin(BookAdmin):
+        list_per_page = 10
+
+    client = make_logged_in(overrides={"models.Book": PagedBookAdmin})
+    page = await client.get("/dev-admin/m/models.Book/?p=1001")
+    nav = re.search(r'<nav class="pagination".*?</nav>', page.text, re.S)
+    assert page.status_code == 200 and (nav is None or 'rel="next"' not in nav[0])
+    deeper = await client.get("/dev-admin/m/models.Book/?p=1002")
+    assert deeper.status_code == 400 and "narrow the search or the filters" in deeper.text

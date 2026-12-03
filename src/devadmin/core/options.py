@@ -62,6 +62,19 @@ class SimpleFilter:
         raise NotImplementedError
 
 
+class Inline:
+    model: str | None = None
+    fk_name: str | None = None
+    fields: list[str] | None = None
+    exclude: list[str] | None = None
+    readonly_fields: list[str] | None = None
+    extra: int = 1
+    max_num: int = 50
+    can_delete: bool = True
+    ordering: list[str] | None = None
+    label: str | None = None
+
+
 class ModelAdmin:
     label: str | None = None
     label_plural: str | None = None
@@ -79,6 +92,7 @@ class ModelAdmin:
     actions: list[str | Callable[..., Any]] | None = None
     transactional: bool = False
     export: bool = True
+    inlines: list[type[Inline]] | None = None
 
     def has_view_permission(self, request: "Request | None", obj: Any = None) -> bool:
         return True

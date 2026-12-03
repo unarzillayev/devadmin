@@ -21,12 +21,34 @@ from devadmin.core.forms import (
     parse_form,
     resolve_fk_values,
 )
-from devadmin.core.links import hidden_note, key_text
+from devadmin.core.links import Claim, hidden_note, key_text
 from devadmin.core.listing import BadRequest, ListParams, build_query
 from devadmin.core.options import ModelAdmin
-from devadmin.core.values import parse_scalar
+from devadmin.core.values import encodable, parse_scalar
+from devadmin.history.encoding import safe_text
+from devadmin.history.records import ChangeRecord
 from devadmin.web import views_delete, views_export, views_history, views_undo
+from devadmin.web.inlines import (
+    DELETE as INLINE_DELETE,
+    KEY as INLINE_KEY,
+    MARKER as INLINE_MARKER,
+    PLACEHOLDER as INLINE_PLACEHOLDER,
+    TOTAL as INLINE_TOTAL,
+    InlineState,
+    Row as InlineRow,
+    current_children,
+    key_names,
+    list_link,
+    load_inlines,
+    number_rows,
+    parent_value,
+    read_inline,
+    settle,
+    summary as inline_summary,
+    unset_text,
+)
 from devadmin.web.links import (
+    LinkBudget,
     LazySchema,
     LinkChange,
     LinkCheck,
@@ -51,6 +73,7 @@ from devadmin.web.deps import (
     url,
 )
 from devadmin.web.guard import route_path
+from devadmin.web.views_delete import DeleteRefused, Entangled, delete_alone
 
 logger = logging.getLogger("devadmin")
 
@@ -203,11 +226,18 @@ def _display(field: FormField, text: str, zone_name: str) -> str:
 def _viewable_target(request: Request, field: FieldInfo) -> BoundAdmin | None:
     if field.relation is None:
         return None
-    try:
-        target = ctx_of(request).site.get(field.relation.target)
-    except KeyError:
-        return None
-    return target if target.options.has_view_permission(request) else None
+    known = getattr(request.state, "devadmin_targets", None)
+    if known is None:
+        known = {}
+        request.state.devadmin_targets = known
+    key = field.relation.target
+    if key not in known:
+        try:
+            target = ctx_of(request).site.get(key)
+        except KeyError:
+            target = None
+        known[key] = target if target is not None and target.options.has_view_permission(request) else None
+    return known[key]
 
 
 def _fk_link(request: Request, field: FieldInfo, value: Any) -> str | None:
@@ -215,6 +245,60 @@ def _fk_link(request: Request, field: FieldInfo, value: Any) -> str | None:
     if value is None or target is None or target.pk.name != field.relation.target_pk:
         return None
     return url(request, "m", target.info.key, value, "")
+
+
+def field_view(
+    request: Request,
+    key: str,
+    field: FormField,
+    values: Mapping[str, str],
+    errors: Mapping[str, str],
+    row: Mapping[str, Any],
+    reprs: Mapping[str, str],
+    stored: Mapping[str, str],
+    zones: Mapping[str, tzinfo],
+    prefix: str = "",
+    autocomplete: bool = True,
+    optional: bool = False,
+) -> FieldView:
+    info = field.info
+    name = info.name
+    site = ctx_of(request).site
+    zone_name = site.zone_name if zones.get(name, site.zone) is site.zone else "UTC"
+    value = values.get(name, "")
+    is_fk = info.type is FieldType.FK
+    target = _viewable_target(request, info) if is_fk else None
+    target_visible = target is not None
+    current_repr = reprs.get(name, "") if target_visible and value == stored.get(name) else ""
+    display = _display(field, value, zone_name)
+    link = None
+    if field.readonly and is_fk and value != "":
+        display = current_repr or value
+        link = _fk_link(request, info, row.get(info.column))
+    autocomplete_url = None
+    if target_visible and not field.readonly and autocomplete:
+        autocomplete_url = url(request, "m", key, "autocomplete", field=name)
+    hint = None if field.readonly else _zone_hint(info, zone_name)
+    return FieldView(
+        name=prefix + name,
+        id=f"field-{prefix}{name}",
+        label=info.label,
+        widget=field.widget,
+        readonly=field.readonly,
+        value=value,
+        display=display,
+        link=link,
+        error=errors.get(name),
+        required=_required(field) and not optional,
+        options=field.options,
+        inputmode=_NUMERIC.get(info.type),
+        maxlength=info.max_length if info.type is FieldType.STR else None,
+        hint=hint,
+        autocomplete_url=autocomplete_url,
+        current_repr=current_repr,
+        nullable=info.nullable,
+        search_hint=search_hint(target) if autocomplete_url and target is not None else "",
+    )
 
 
 def _groups(admin: BoundAdmin, views: list[FieldView]) -> list[GroupView]:
@@ -245,6 +329,7 @@ class FormPage:
     view_only: bool = False
     links: dict[str, LinkState] = dataclass_field(default_factory=dict)
     link_check: LinkCheck | None = None
+    inlines: list[InlineState] = dataclass_field(default_factory=list)
 
     async def render(self, status_code: int = 200) -> Response:
         request, admin, obj = self.request, self.admin, self.obj
@@ -256,6 +341,8 @@ class FormPage:
         views = [self._field(field, reprs, stored, zones) for field in self.fields]
         pk = None if is_new else ctx.adapter.pk_of(obj)
         options = admin.options
+        inline_views = [await _inline_view(request, state) for state in self.inlines]
+        failed = bool(self.errors) or any(state.has_errors for state in self.inlines)
         return render(
             request,
             "form.html",
@@ -266,7 +353,8 @@ class FormPage:
             view_only=self.view_only,
             object_repr="" if is_new else ctx.adapter.repr_of(obj),
             form_groups=_groups(admin, views),
-            form_error=self.form_error or (FIX_ERRORS if self.errors else ""),
+            inlines=inline_views,
+            form_error=self.form_error or (FIX_ERRORS if failed else ""),
             action=url(request, "m", self.key, "add") if is_new else url(request, "m", self.key, pk, ""),
             history_link=None if is_new else url(request, "m", self.key, pk, "history"),
             delete_link=(
@@ -279,48 +367,9 @@ class FormPage:
     def _field(
         self, field: FormField, reprs: dict[str, str], stored: dict[str, str], zones: dict[str, tzinfo]
     ) -> FieldView:
-        request = self.request
-        info = field.info
-        name = info.name
-        site = ctx_of(request).site
-        zone_name = site.zone_name if zones.get(name, site.zone) is site.zone else "UTC"
-        value = self.values.get(name, "")
-        is_fk = info.type is FieldType.FK
-        target = _viewable_target(request, info) if is_fk else None
-        target_visible = target is not None
-        current_repr = reprs.get(name, "") if target_visible and value == stored.get(name) else ""
-        display = _display(field, value, zone_name)
-        link = None
-        if field.readonly and is_fk and value != "":
-            display = current_repr or value
-            link = _fk_link(request, info, self.row.get(info.column))
-        autocomplete_url = None
-        if target_visible and not field.readonly:
-            autocomplete_url = url(request, "m", self.key, "autocomplete", field=name)
-        if info.type is FieldType.M2M:
+        if field.info.type is FieldType.M2M:
             return self._links_field(field)
-        hint = None if field.readonly else _zone_hint(info, zone_name)
-        return FieldView(
-            name=name,
-            id=f"field-{name}",
-            label=info.label,
-            widget=field.widget,
-            readonly=field.readonly,
-            value=value,
-            display=display,
-            link=link,
-            error=self.errors.get(name),
-            required=_required(field),
-            options=field.options,
-            inputmode=_NUMERIC.get(info.type),
-            maxlength=info.max_length if info.type is FieldType.STR else None,
-            hint=hint,
-            autocomplete_url=autocomplete_url,
-            current_repr=current_repr,
-            nullable=info.nullable,
-            search_hint=search_hint(target) if autocomplete_url and target is not None else "",
-        )
-
+        return field_view(self.request, self.key, field, self.values, self.errors, self.row, reprs, stored, zones)
 
     def _links_field(self, field: FormField) -> FieldView:
         request = self.request
@@ -330,13 +379,14 @@ class FormPage:
         check = self.link_check
         wanted = check.wanted.get(name) if check is not None else None
         extra = check.names.get(name, {}) if check is not None else {}
+        posted = check.shown.get(name) if check is not None else None
+        if wanted is not None and posted is not None:
+            wanted = [*wanted, *(text for text in state.names if text not in posted)]
         views = _link_views(state, wanted, extra, state.room)
         if field.readonly:
             views = [view for view in views if view.checked or view.hidden]
         extras = sum(1 for view in views if not view.hidden and view.value not in state.names)
-        shown = check.shown.get(name) if check is not None else None
-        if shown is None:
-            shown = list(state.names)
+        shown = [view.value for view in views if not view.hidden and view.value in state.names]
         editable = not field.readonly
         autocomplete_url = url(request, "m", self.key, "autocomplete", field=name) if editable else None
         display = ", ".join(view.text for view in views) if views else NO_LINKS
@@ -407,6 +457,126 @@ def _with_links(fields: list[FormField], states: dict[str, LinkState]) -> list[F
     return result
 
 
+@dataclass(frozen=True)
+class InlineRowView:
+    fields: list[FieldView]
+    marker_name: str | None
+    key_name: str | None
+    key: str
+    delete_name: str | None
+    delete: bool
+    link: str | None
+    error: str
+    error_link: str | None
+    has_error: bool
+
+
+@dataclass(frozen=True)
+class InlineView:
+    prefix: str
+    label: str
+    singular: str
+    headers: list[str]
+    rows: list[InlineRowView]
+    template: InlineRowView | None
+    editable: bool
+    total_name: str
+    total: int
+    room: int
+    deletable: bool
+    note: str
+    error: str
+    errors: list[str]
+    list_link: str | None
+    list_text: str
+    columns: int
+
+
+def _inline_row(
+    request: Request,
+    state: InlineState,
+    row: InlineRow,
+    reprs: Mapping[str, str],
+    index: str,
+) -> InlineRowView:
+    child = state.child
+    in_form = state.editable and row.index is not None
+    prefix = f"{state.bound.prefix}-{index}-"
+    choosable = set(child.form_fields)
+    stored = row.initial if row.obj is not None else {}
+    fields = [
+        field_view(
+            request,
+            child.info.key,
+            form_field,
+            row.values,
+            row.errors,
+            row.raw,
+            reprs,
+            stored,
+            row.zones,
+            prefix=prefix,
+            autocomplete=form_field.info.name in choosable,
+            optional=row.obj is None,
+        )
+        for form_field in row.fields
+    ]
+    existing = in_form and row.obj is not None
+    return InlineRowView(
+        fields=fields,
+        marker_name=prefix + INLINE_MARKER if in_form else None,
+        key_name=prefix + INLINE_KEY if existing else None,
+        key=key_text(row.pk) if row.obj is not None else "",
+        delete_name=prefix + INLINE_DELETE if existing and row.deletable else None,
+        delete=row.delete,
+        link=row.link,
+        error=row.error,
+        error_link=row.error_link,
+        has_error=bool(row.error or row.errors),
+    )
+
+
+async def _inline_view(request: Request, state: InlineState) -> InlineView:
+    number_rows(state)
+    bound = state.bound
+    rows = []
+    names = await key_names(request, state)
+    for position, row in enumerate(state.rows):
+        reprs = names[position]
+        rows.append(_inline_row(request, state, row, reprs, str(row.index) if row.index is not None else f"v{position}"))
+    rows += [_inline_row(request, state, row, {}, str(row.index)) for row in state.new_rows]
+    template = None
+    if state.editable and state.can_add:
+        blank = replace(state.blank, index=0, values=dict(state.blank.initial))
+        template = _inline_row(request, state, blank, {}, INLINE_PLACEHOLDER)
+    deletable = state.editable and any(row.deletable for row in state.rows)
+    headers = [form_field.info.label for form_field in state.blank.fields]
+    total = sum(1 for row in state.rows if row.index is not None) + len(state.new_rows)
+    return InlineView(
+        prefix=bound.prefix,
+        label=bound.label,
+        singular=state.singular.lower(),
+        headers=headers,
+        rows=rows,
+        template=template,
+        editable=state.editable,
+        total_name=f"{bound.prefix}-{INLINE_TOTAL}",
+        total=total,
+        room=max(state.capacity - len(state.new_rows), 0) if template is not None else 0,
+        deletable=deletable,
+        note=state.note,
+        error=state.error,
+        errors=state.errors,
+        list_link=list_link(request, state),
+        list_text=f"Open the list of {state.child.label_plural.lower()}",
+        columns=len(headers) + 1 + int(deletable),
+    )
+
+
+def _claims(states: list[InlineState]) -> list[Claim]:
+    return [state.claim for state in states if state.claim is not None]
+
+
 def _redirect(request: Request, key: str, obj: Any | None, message: str, allow_another: bool) -> Response:
     ctx = ctx_of(request)
     form = ctx.form
@@ -431,30 +601,52 @@ def _parsed(
     return result
 
 
+async def _prepare(
+    request: Request, admin: BoundAdmin, obj: Any | None, fields: list[FormField], view_only: bool
+) -> tuple[list[FormField], dict[str, LinkState], list[InlineState]]:
+    inlines = await load_inlines(request, admin, obj, view_only)
+    states = await load_states(request, admin, obj, fields, _claims(inlines))
+    settle(inlines)
+    return _with_links(fields, states), states, inlines
+
+
+def _read_inlines(request: Request, inlines: list[InlineState]) -> None:
+    ctx = ctx_of(request)
+    convert = _key_converter(ctx)
+    for state in inlines:
+        read_inline(request, state, ctx.form, convert)
+
+
 async def add_page(request: Request, key: str) -> Response:
     admin = get_admin(request, key)
     if not admin.options.has_add_permission(request):
         raise HTTPException(404)
     fields = form_fields(admin, admin.sensitive, is_new=True, view_only=False)
-    states = await load_states(request, admin, None, fields)
-    fields = _with_links(fields, states)
+    fields, states, inlines = await _prepare(request, admin, None, fields, False)
     defaults = initial_values(fields, {}, ctx_of(request).site.zone)
     if request.method == "GET":
-        return await FormPage(request, admin, key, fields, None, {}, defaults, {}, links=states).render()
+        page = FormPage(request, admin, key, fields, None, {}, defaults, {}, links=states, inlines=inlines)
+        return await page.render()
     result = _parsed(request, fields, None, {})
     check = await check_links(request, states, fields, ctx_of(request).form)
+    _read_inlines(request, inlines)
     values = {**defaults, **result.raw}
     errors = {**result.errors, **check.errors}
-    if errors:
-        page = FormPage(request, admin, key, fields, None, {}, values, errors, links=states, link_check=check)
-        return await page.render(400)
-    try:
-        saved = await _write(request, admin, None, result.data, links=check.changes)
-    except _Rejected as rejected:
-        page = FormPage(
-            request, admin, key, fields, None, {}, values, {}, rejected.message, links=states, link_check=check
+
+    def page(errors: dict[str, str], message: str = "") -> FormPage:
+        return FormPage(
+            request, admin, key, fields, None, {}, values, errors, message, links=states, link_check=check, inlines=inlines
         )
-        return await page.render(400)
+
+    if errors or any(state.has_errors for state in inlines):
+        return await page(errors).render(400)
+    try:
+        saved = await _save(request, admin, None, result.data, check.changes, inlines)
+    except _Rejected as rejected:
+        return await page({}, rejected.message).render(400)
+    except _RowFailed as failed:
+        failed.mark()
+        return await page({}).render(400)
     return _redirect(request, key, saved.obj, saved.message, allow_another=True)
 
 
@@ -468,37 +660,152 @@ async def change_page(request: Request, key: str, raw_pk: str) -> Response:
         raise HTTPException(404)
     if request.method == "GET":
         fields = form_fields(admin, admin.sensitive, is_new=False, view_only=not can_change)
-        states = await load_states(request, admin, obj, fields)
-        fields = _with_links(fields, states)
+        fields, states, inlines = await _prepare(request, admin, obj, fields, not can_change)
         row = ctx.adapter.to_dict(obj)
         values = initial_values(fields, row, ctx.site.zone)
-        page = FormPage(request, admin, key, fields, obj, row, values, {}, view_only=not can_change, links=states)
+        page = FormPage(
+            request, admin, key, fields, obj, row, values, {}, view_only=not can_change, links=states, inlines=inlines
+        )
         return await page.render()
     if not can_change:
         raise HTTPException(403)
     fields = form_fields(admin, admin.sensitive, is_new=False, view_only=False)
-    states = await load_states(request, admin, obj, fields)
-    fields = _with_links(fields, states)
+    fields, states, inlines = await _prepare(request, admin, obj, fields, False)
     row = ctx.adapter.to_dict(obj)
     initial = initial_values(fields, row, ctx.site.zone)
     result = _parsed(request, fields, initial, row)
     check = await check_links(request, states, fields, ctx.form)
+    _read_inlines(request, inlines)
     values = {**initial, **result.raw}
     errors = {**result.errors, **check.errors}
-    if errors:
-        page = FormPage(request, admin, key, fields, obj, row, values, errors, links=states, link_check=check)
-        return await page.render(400)
-    if not result.data and not check.changes:
+
+    def page(errors: dict[str, str], message: str = "") -> FormPage:
+        return FormPage(
+            request, admin, key, fields, obj, row, values, errors, message, links=states, link_check=check, inlines=inlines
+        )
+
+    if errors or any(state.has_errors for state in inlines):
+        return await page(errors).render(400)
+    if not result.data and not check.changes and not any(state.changed for state in inlines):
         message = f'{admin.label} "{short_repr(ctx.adapter.repr_of(obj))}" was not changed.'
         return _redirect(request, key, obj, message, allow_another=False)
     try:
-        saved = await _write(request, admin, obj, result.data, links=check.changes)
+        saved = await _save(request, admin, obj, result.data, check.changes, inlines)
     except _Rejected as rejected:
-        page = FormPage(
-            request, admin, key, fields, obj, row, values, {}, rejected.message, links=states, link_check=check
-        )
-        return await page.render(400)
+        return await page({}, rejected.message).render(400)
+    except _RowFailed as failed:
+        failed.mark()
+        return await page({}).render(400)
     return _redirect(request, key, saved.obj, saved.message, allow_another=False)
+
+
+class _RowFailed(Exception):
+    def __init__(self, row: InlineRow, message: str, link: str | None = None) -> None:
+        super().__init__(message)
+        self.row = row
+        self.message = message
+        self.link = link
+
+    def mark(self) -> None:
+        self.row.error = self.message
+        self.row.error_link = self.link
+
+
+MOVED = "This row was deleted or moved since the page was loaded, so nothing was saved."
+ENTANGLED = (
+    "Deleting this row would also delete, empty or be blocked by other rows, so nothing was saved."
+    " Delete it on its own page, which lists them."
+)
+
+
+async def _save(
+    request: Request,
+    admin: BoundAdmin,
+    obj: Any | None,
+    data: dict[str, Any],
+    links: Mapping[str, LinkChange],
+    inlines: list[InlineState],
+) -> Saved:
+    if not any(state.changed for state in inlines):
+        return await _write(request, admin, obj, data, links=links)
+    ctx = ctx_of(request)
+    is_new = obj is None
+    adapter = ctx.adapter
+    written = is_new or bool(data) or bool(links)
+    parent = obj
+    async with adapter.atomic():
+        async with ctx.history.action(
+            actor=ctx.actor,
+            summary="",
+            kind="create" if is_new else "update",
+            source="panel",
+            ip=client_address(request),
+        ) as act:
+            if written:
+                saved = await _write(request, admin, obj, data, links=links)
+                if saved.obj is None:
+                    raise _Rejected(
+                        f"{admin.label} was not saved: its save_model returned no object, so the rows below"
+                        " could not be saved."
+                    )
+                parent = saved.obj
+            pk_text = safe_text(adapter.pk_of(parent))
+            act._set_meta("inline", {"model": admin.info.key, "pk": pk_text})
+            budget = LinkBudget()
+            for state in inlines:
+                if state.changed:
+                    await _apply_inline(request, admin, state, parent, budget)
+            if budget.unrecorded:
+                act._set_meta("links_unrecorded", [[key, pk] for key, pk in budget.unrecorded])
+            recorded = act._records()
+            if recorded and not any(
+                change.model_key == admin.info.key and change.object_pk == pk_text for change in recorded
+            ):
+                act.add(ChangeRecord(admin.info.key, pk_text, adapter.repr_of(parent), "update", {}, {}, {}))
+    text = short_repr(adapter.repr_of(parent))
+    changes = inline_summary(inlines)
+    if written:
+        return Saved(parent, f'{admin.label} "{text}" was {"added" if is_new else "changed"}: {changes}.')
+    return Saved(parent, f'{admin.label} "{text}": {changes}.')
+
+
+async def _apply_inline(
+    request: Request, admin: BoundAdmin, state: InlineState, parent: Any, budget: LinkBudget
+) -> None:
+    ctx = ctx_of(request)
+    child = state.child
+    state.parent_value = parent_value(request, admin, state.bound, parent)
+    if state.parent_value is None:
+        raise _Rejected(unset_text(admin, state.bound, child, saving=True))
+    existing = [*state.deletes, *state.updates]
+    current = await current_children(request, state, [row.pk for row in existing])
+    for row in existing:
+        if key_text(row.pk) not in current:
+            raise _RowFailed(row, MOVED)
+    for row in state.deletes:
+        try:
+            row.outcome = await delete_alone(ctx, child, current[key_text(row.pk)], request, budget)
+        except Entangled:
+            raise _RowFailed(row, ENTANGLED, url(request, "m", child.info.key, row.pk, "delete")) from None
+        except DeleteRefused as refused:
+            raise _RowFailed(row, refused.message) from None
+    for row in state.updates:
+        await _write_row(request, child, row, current[key_text(row.pk)], row.data)
+    for row in state.touched_rows:
+        await _write_row(request, child, row, None, {**row.data, state.bound.fk.name: state.parent_value})
+
+
+async def _write_row(request: Request, child: BoundAdmin, row: InlineRow, obj: Any | None, data: dict) -> None:
+    try:
+        saved = await _write(request, child, obj, data)
+    except _Rejected as rejected:
+        raise _RowFailed(row, rejected.message) from None
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise _RowFailed(row, MOVED) from None
+        raise
+    if saved.obj is None:
+        raise _RowFailed(row, f"Nothing was saved: save_model of this {child.label.lower()} returned no object.")
 
 
 def _overridden(admin: BoundAdmin) -> bool:
@@ -516,7 +823,7 @@ async def _write(
 ) -> Saved:
     links = dict(links or {})
     try:
-        if not _overridden(admin) or admin.options.transactional or (obj is not None and not data):
+        if not _overridden(admin) or admin.options.transactional:
             return await _write_in_transaction(request, admin, obj, data, meta, verb, links)
         return await _write_through_service(request, admin, obj, data, meta, verb, links)
     except _SaveFailed as failed:
@@ -529,9 +836,10 @@ async def _write(
 
 async def _perform(request: Request, admin: BoundAdmin, obj: Any | None, data: dict[str, Any]) -> Any:
     is_new = obj is None
-    if not is_new and not data:
+    overridden = _overridden(admin)
+    if not is_new and not data and not overridden:
         return obj
-    if _overridden(admin):
+    if overridden:
         try:
             returned = await admin.options.save_model(request, obj, data, is_new)
         except HTTPException:
@@ -726,7 +1034,7 @@ async def autocomplete(request: Request, key: str) -> Response:
     except RejectedValue:
         return JSONResponse({"results": []})
     results = [
-        {"id": str(ctx.adapter.to_dict(row).get(stored.column)), "text": ctx.adapter.repr_of(row)} for row in rows
+        {"id": str(ctx.adapter.to_dict(row).get(stored.column)), "text": encodable(ctx.adapter.repr_of(row))} for row in rows
     ]
     return JSONResponse({"results": results})
 

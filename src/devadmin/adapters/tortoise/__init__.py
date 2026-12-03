@@ -62,6 +62,9 @@ class TortoiseAdapter:
     async def count(self, model: Any, query: Query) -> int:
         return await queries.count(model, query)
 
+    async def count_up_to(self, model: Any, query: Query, limit: int) -> int:
+        return await queries.count_up_to(model, query, limit)
+
     async def estimate_count(self, model: Any) -> int | None:
         return await queries.estimate_count(model)
 
@@ -74,8 +77,14 @@ class TortoiseAdapter:
     async def restore(self, model: Any, data: dict[str, Any]) -> Any:
         return await queries.restore(model, data)
 
+    async def restore_many(self, model: Any, rows: list[dict[str, Any]]) -> None:
+        await queries.restore_many(model, rows)
+
     async def set_if(self, model: Any, pk: Any, field: str, expected: Any, value: Any) -> bool:
         return await queries.set_if(model, pk, field, expected, value)
+
+    async def set_many_if(self, model: Any, field: str, expected: Any, values: list[tuple[Any, Any]]) -> list[Any]:
+        return await queries.set_many_if(model, field, expected, values)
 
     async def update(self, obj: Any, data: dict[str, Any]) -> Any:
         return await queries.update(obj, data)
@@ -108,11 +117,23 @@ class TortoiseAdapter:
     async def add_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int:
         return await links.add_links(model, field, pk, targets)
 
+    async def add_links_many(self, model: Any, field: str, pairs: list[tuple[Any, Any]]) -> int:
+        return await links.add_links_many(model, field, pairs)
+
     async def remove_links(self, model: Any, field: str, pk: Any, targets: list[Any]) -> int:
         return await links.remove_links(model, field, pk, targets)
 
+    def indexed(self, model: Any, field: str) -> bool:
+        return introspect.indexed(model, field)
+
+    def fills_fields(self, model: Any) -> bool:
+        return queries._saves_other_columns(model)
+
     async def fk_reprs(self, obj: Any) -> dict[str, str]:
         return await queries.fk_reprs(obj)
+
+    async def fk_reprs_many(self, objs: list[Any]) -> list[dict[str, str]]:
+        return await queries.fk_reprs_many(objs)
 
     def atomic(self) -> AbstractAsyncContextManager[Any]:
         return in_transaction(self.connection_name)

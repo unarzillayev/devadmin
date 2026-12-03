@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -41,7 +42,8 @@ async def _service_write(obj, data, is_new):
     values = {_COLUMNS.get(name, name): value for name, value in data.items()}
     if is_new:
         return await Book.create(**values)
-    await Book.filter(id=obj.id).update(**values)
+    if values:
+        await Book.filter(id=obj.id).update(**values)
     return obj
 
 
@@ -940,7 +942,7 @@ async def test_pages_have_no_inline_script_style_or_handlers(make_logged_in, log
         assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page.text)
         assert not re.search(r"\sstyle=", page.text)
         assert not re.search(r"\son[a-z]+=", page.text)
-        assert 'src="/dev-admin/static/autocomplete.js"' in page.text
+        assert 'src="/dev-admin/static/autocomplete.js?v=' in page.text
         for name, value in SECURITY_HEADERS.items():
             assert page.headers[name] == value
 
@@ -1433,8 +1435,15 @@ async def test_more_links_than_the_bound_make_the_field_read_only(logged_in, boo
     page = await logged_in.get(f"{BOOK}/{book.id}/")
     assert f"More than {MAX_LINKS} links: too many to edit here." in page.text
     assert 'name="tags"' not in page.text
-    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
-    assert response.status_code == 303 and len(await (await Book.get(id=book.id)).tags.all()) == MAX_LINKS + 1
+    untouched = await post_form(logged_in, f"{BOOK}/{book.id}/", rendered_form(page))
+    assert untouched.status_code == 303
+    fallback = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": [""]})
+    assert fallback.status_code == 303
+    first = str((await Tag.all().order_by("id").first()).id)
+    shown = {**form_of(book), "tags": [""], "_shown.tags": f'["{first}"]'}
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", shown)
+    assert response.status_code == 400 and "this field cannot be edited here any more" in response.text
+    assert len(await (await Book.get(id=book.id)).tags.all()) == MAX_LINKS + 1
 
 
 async def test_adding_beyond_the_bound_is_refused(logged_in, book, adapter):
@@ -1510,7 +1519,7 @@ async def test_service_save_model_gets_no_links_and_the_panel_writes_them_after_
     entry = (await _history(adapter, "models.Book", book.id))[0]
     assert set(entry.changes[0].changes) == {"title", "tags"}
     only_links = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(await Book.get(id=book.id)), "tags": [""]})
-    assert only_links.status_code == 303 and _SERVICE_CALLS == [("service", False)]
+    assert only_links.status_code == 303 and _SERVICE_CALLS == [("service", False), ("service", False)]
     assert await _tag_names(book) == []
 
 
@@ -1605,7 +1614,7 @@ async def test_the_form_link_budget_makes_later_link_fields_read_only(make_kinds
     await shelf.keys.add(await CharKey.create(code="k"))
     page = await client.get(f"/dev-admin/m/kinds.Shelf/{shelf.id}/")
     assert 'name="gadgets"' in page.text and 'name="keys"' not in page.text
-    assert "Too many links in this form to edit them all here; save the other link fields first." in page.text
+    assert "This form has too many inputs to edit these links here. Removing links from the fields above, saving and reloading the page lets you edit them." in page.text
 
 
 async def test_the_add_form_with_a_service_save_model_links_the_returned_object(make_logged_in, author, adapter):
@@ -1727,3 +1736,314 @@ async def test_link_autocomplete_looks_past_rows_the_viewer_may_not_see(make_log
     await Tag.bulk_create([Tag(name="secret") for _ in range(60)])
     results = (await client.get(f"{BOOK}/autocomplete?field=tags&q=")).json()["results"]
     assert results == [{"id": str(visible.id), "text": "visible"}]
+
+
+async def test_after_an_error_a_link_added_meanwhile_is_shown_checked_and_counted_as_shown(logged_in, book, adapter):
+    classic, drama = await _tags("classic", "drama")
+    await book.tags.add(classic)
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    await book.tags.add(drama)
+    data = {**rendered_form(page), "price": "x"}
+    failed = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert failed.status_code == 400
+    assert re.search(rf'value="{drama.id}" checked> drama', failed.text)
+    resubmitted = rendered_form(failed)
+    assert set(json.loads(resubmitted[f"_shown.tags"])) == {str(classic.id), str(drama.id)}
+    resubmitted["price"] = "1"
+    resubmitted["tags"] = [value for value in resubmitted["tags"] if value != str(drama.id)]
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", resubmitted)
+    assert response.status_code == 303 and await _tag_names(book) == ["classic"]
+
+
+async def test_edits_to_a_link_field_that_lost_its_room_are_refused(make_kinds_logged_in, monkeypatch, adapter):
+    import devadmin.web.links
+    from tests.app.kinds import Shelf
+
+    monkeypatch.setattr(devadmin.web.links, "FORM_FIELDS", 18)
+    client = make_kinds_logged_in()
+    shelf = await Shelf.create(name="s")
+    await shelf.gadgets.add(await Gadget.create(code="g1"))
+    await CharKey.create(code="k")
+    path = f"/dev-admin/m/kinds.Shelf/{shelf.id}/"
+    page = await client.get(path)
+    assert 'name="keys"' in page.text
+    await shelf.gadgets.add(await Gadget.create(code="g2"))
+    untouched = await post_form(client, path, rendered_form(page))
+    assert untouched.status_code == 303
+    data = rendered_form(page)
+    data["keys"] = [*data["keys"], "k"]
+    data["name"] = "renamed"
+    response = await post_form(client, path, data)
+    assert response.status_code == 400
+    assert "Nothing was saved, because this field cannot be edited here any more:" in unescape(response.text)
+    assert await shelf.keys.all() == [] and (await Shelf.get(id=shelf.id)).name == "s"
+
+
+def test_the_link_box_never_submits_on_enter_and_names_a_typed_key():
+    from pathlib import Path
+
+    import devadmin
+
+    script = (Path(devadmin.__file__).parent / "web" / "static" / "autocomplete.js").read_text()
+    enter = script.split('event.key === "Enter"', 1)[1].split('event.key === "Escape"', 1)[0]
+    assert "} else if (handlers.many) {\n          event.preventDefault();" in enter
+    assert "many: true" in script
+    assert '"Will be added as key " + typed + " when you save, unless you pick a result."' in script
+    assert "innerHTML" not in script and "style." not in script
+
+
+async def test_after_an_error_the_shown_keys_are_exactly_the_links_the_page_shows(logged_in, book):
+    import json
+
+    classic, russian = await _tags("classic", "russian")
+    await book.tags.add(classic, russian)
+    first = await logged_in.get(f"{BOOK}/{book.id}/")
+    await book.tags.remove(classic)
+    data = rendered_form(first)
+    data["price"] = "abc"
+    second = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert second.status_code == 400
+    shown = json.loads(unescape(re.search(r'name="_shown.tags" value="([^"]*)"', second.text)[1]))
+    assert shown == [str(russian.id)]
+    await book.tags.add(classic)
+    again = rendered_form(second)
+    again["price"] = "3"
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", again)
+    assert response.status_code == 303 and await _tag_names(book) == ["classic", "russian"]
+
+
+async def test_without_shown_keys_a_concurrent_link_change_does_not_refuse_a_read_only_field(make_logged_in, book):
+    client = make_logged_in(overrides={"models.Book": BookAdmin, "models.Tag": HiddenTagAdmin})
+    secret, other = await _tags("secret", "other")
+    await book.tags.add(secret)
+    await book.tags.add(other)
+    data = {**form_of(book), "title": "Renamed", "tags": ["", str(secret.id)]}
+    response = await post_form(client, f"{BOOK}/{book.id}/", data)
+    assert response.status_code == 303 and (await Book.get(id=book.id)).title == "Renamed"
+    assert await _tag_names(book) == ["other", "secret"]
+
+
+_HOOK_DATA: list[tuple[dict, bool]] = []
+
+
+class RefusingBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        raise PermissionError("books are frozen")
+
+
+class RecordingTransactionalBookAdmin(BookAdmin):
+    transactional = True
+
+    async def save_model(self, request, obj, data, is_new):
+        assert _in_transaction()
+        _HOOK_DATA.append((dict(data), is_new))
+        return await _service_write(obj, data, is_new)
+
+
+class RecordingServiceBookAdmin(BookAdmin):
+    async def save_model(self, request, obj, data, is_new):
+        assert not _in_transaction()
+        _HOOK_DATA.append((dict(data), is_new))
+        return await _service_write(obj, data, is_new)
+
+
+async def test_a_refusing_save_model_also_refuses_a_save_that_changes_only_links(make_logged_in, book, adapter):
+    (classic,) = await _tags("classic")
+    client = make_logged_in(overrides={"models.Book": RefusingBookAdmin})
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id)]})
+    assert response.status_code == 400 and "Saving failed: books are frozen" in response.text
+    assert await _tag_names(book) == [] and await adapter.history.recent(0, 10) == []
+
+
+@pytest.mark.parametrize("admin_class", [RecordingTransactionalBookAdmin, RecordingServiceBookAdmin])
+async def test_a_save_model_is_called_with_empty_data_for_a_link_only_save(make_logged_in, book, adapter, admin_class):
+    (classic,) = await _tags("classic")
+    _HOOK_DATA.clear()
+    client = make_logged_in(overrides={"models.Book": admin_class})
+    response = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id)]})
+    assert response.status_code == 303 and _HOOK_DATA == [({}, False)]
+    assert await _tag_names(book) == ["classic"]
+    (entry,) = await _history(adapter, "models.Book", book.id)
+    assert set(entry.changes[0].changes) == {"tags"}
+    untouched = await post_form(client, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id)]})
+    assert untouched.status_code == 303 and _HOOK_DATA == [({}, False)]
+
+
+async def test_the_panels_own_link_only_save_does_not_update_the_row(logged_in, book, monkeypatch):
+    (classic,) = await _tags("classic")
+    adapter = logged_in.devadmin.config.adapter
+
+    async def no_update(obj, data):
+        raise AssertionError("the row was updated")
+
+    monkeypatch.setattr(adapter, "update", no_update)
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", {**form_of(book), "tags": ["", str(classic.id)]})
+    assert response.status_code == 303 and await _tag_names(book) == ["classic"]
+
+
+async def test_a_service_save_whose_links_are_refused_keeps_the_object_and_says_so(make_logged_in, book, adapter, monkeypatch):
+    (classic,) = await _tags("classic")
+    client = make_logged_in(overrides={"models.Book": RecordingServiceBookAdmin})
+    panel_adapter = client.devadmin.config.adapter
+
+    async def refuse(*args, **kwargs):
+        raise IntegrityError("link refused")
+
+    monkeypatch.setattr(panel_adapter, "add_links", refuse)
+    response = await post_form(
+        client, f"{BOOK}/{book.id}/", {**form_of(book), "title": "Served", "tags": ["", str(classic.id)]}
+    )
+    assert response.status_code == 303
+    flash = unescape((await client.get(f"{BOOK}/")).text)
+    assert 'Book "Served" was changed, but its links could not be written: link refused' in flash
+    assert (await Book.get(id=book.id)).title == "Served" and await _tag_names(book) == []
+    (entry,) = await _history(adapter, "models.Book", book.id)
+    assert set(entry.changes[0].changes) == {"title"}
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+async def test_a_shown_keys_value_nested_very_deep_is_treated_as_absent(logged_in, book):
+    (classic,) = await _tags("classic")
+    deep = "[" * 20_000 + "]" * 20_000
+    data = {**form_of(book), "tags": ["", str(classic.id)], "_shown.tags": deep}
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert response.status_code == 303 and await _tag_names(book) == ["classic"]
+
+
+@pytest.mark.parametrize("depth", [101, 20_000])
+async def test_typed_json_nested_too_deep_is_a_field_error(logged_in, book, depth):
+    data = {**form_of(book), "meta": "[" * depth + "]" * depth}
+    response = await post_form(logged_in, f"{BOOK}/{book.id}/", data)
+    assert response.status_code == 400 and "JSON nested more than 100 levels deep cannot be saved." in response.text
+    assert (await Book.get(id=book.id)).meta is None
+
+
+async def test_typed_json_at_the_depth_limit_is_saved(logged_in, book):
+    data = {**form_of(book), "meta": "[" * 100 + "]" * 100}
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/", data)).status_code == 303
+    assert (await Book.get(id=book.id)).meta == _nested(100)
+
+
+async def test_a_row_holding_json_nested_too_deep_can_be_edited_deleted_and_restored(logged_in, book, adapter):
+    await Book.filter(id=book.id).update(meta=_nested(600))
+    stored = await Book.get(id=book.id)
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    assert page.status_code == 200
+    data = {**rendered_form(page), "title": "Renamed"}
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/", data)).status_code == 303
+    (entry,) = await _history(adapter, "models.Book", book.id)
+    change = entry.changes[0]
+    assert set(change.changes) == {"title"} and change.snapshot["meta"]["too_deep"] == 100
+    assert change.field_labels["meta"]["too_deep"] is True
+    await Book.filter(id=book.id).update(meta=_nested(700))
+    data = {**rendered_form(await logged_in.get(f"{BOOK}/{book.id}/")), "title": "Again"}
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/", data)).status_code == 303
+    second = (await _history(adapter, "models.Book", book.id))[0].changes[0]
+    assert set(second.changes) == {"title"}
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/delete", {})).status_code == 303
+    assert not await Book.exists(id=book.id)
+    deleted = (await _history(adapter, "models.Book", book.id))[0]
+    history = unescape((await logged_in.get(f"{BOOK}/{book.id}/history")).text)
+    assert "(nested too deep to record)" in history
+    restore = f"{BOOK}/{book.id}/history/{deleted.action_id}/restore"
+    page = unescape((await logged_in.get(restore)).text)
+    assert "Nested too deeply, so its value was not stored" in page
+    assert (await post_form(logged_in, restore, {})).status_code == 303
+    assert (await Book.get(id=book.id)).meta is None and stored.meta is not None
+
+
+async def test_a_change_of_a_json_value_nested_too_deep_is_recorded_without_its_values(logged_in, book, adapter):
+    from devadmin import history
+
+    await Book.filter(id=book.id).update(meta=_nested(600))
+    obj = await Book.get(id=book.id)
+    async with history.action(actor=None, summary="host") as act:
+        before = history.snapshot(obj)
+        obj.meta = _nested(650)
+        await obj.save()
+        await act.record_update(obj, before=before)
+    (entry,) = await _history(adapter, "models.Book", book.id)
+    change = entry.changes[0].changes["meta"]
+    assert change["old"]["too_deep"] == 100 and change["old"]["digest"] != change["new"]["digest"]
+    revert = f"{BOOK}/{book.id}/history/{entry.action_id}/revert"
+    page = unescape((await logged_in.get(revert)).text)
+    assert "Nested too deeply, so its old value was not stored." in page
+
+
+def _sqlite_only():
+    if connections.get("default").capabilities.dialect != "sqlite":
+        pytest.skip("PostgreSQL json columns cannot hold NaN, Infinity or lone surrogates")
+
+
+async def test_a_json_value_holding_nan_or_infinity_is_never_written_back_as_text(logged_in, book, adapter):
+    from devadmin import history
+
+    _sqlite_only()
+    await Book.filter(id=book.id).update(meta=[float("nan"), float("inf"), float("-inf")])
+    page = await logged_in.get(f"{BOOK}/{book.id}/")
+    data = {**rendered_form(page), "title": "Renamed"}
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/", data)).status_code == 303
+    (renamed,) = await _history(adapter, "models.Book", book.id)
+    assert set(renamed.changes[0].changes) == {"title"}
+    assert renamed.changes[0].snapshot["meta"]["non_finite"] is True
+    assert renamed.changes[0].field_labels["meta"]["non_finite"] is True
+    obj = await Book.get(id=book.id)
+    async with history.action(actor=None, summary="host") as act:
+        before = history.snapshot(obj)
+        obj.meta = [1]
+        await obj.save()
+        await act.record_update(obj, before=before)
+    changed = (await _history(adapter, "models.Book", book.id))[0]
+    revert = unescape((await logged_in.get(f"{BOOK}/{book.id}/history/{changed.action_id}/revert")).text)
+    assert "Holds NaN or Infinity, so its old value was not stored." in revert
+    assert "(holds NaN or Infinity; not recorded)" in revert and '"digest"' not in revert
+    await Book.filter(id=book.id).update(meta=[float("nan")])
+    assert (await post_form(logged_in, f"{BOOK}/{book.id}/delete", {})).status_code == 303
+    deleted = (await _history(adapter, "models.Book", book.id))[0]
+    restore = f"{BOOK}/{book.id}/history/{deleted.action_id}/restore"
+    assert "Holds NaN or Infinity, so its value was not stored" in unescape((await logged_in.get(restore)).text)
+    assert (await post_form(logged_in, restore, {})).status_code == 303
+    assert (await Book.get(id=book.id)).meta is None
+
+
+async def test_the_revert_page_shows_a_too_deep_value_as_on_the_history_page(logged_in, book, adapter):
+    from devadmin import history
+
+    await Book.filter(id=book.id).update(meta=_nested(300))
+    obj = await Book.get(id=book.id)
+    async with history.action(actor=None, summary="host") as act:
+        before = history.snapshot(obj)
+        obj.meta = [1]
+        await obj.save()
+        await act.record_update(obj, before=before)
+    (entry,) = await _history(adapter, "models.Book", book.id)
+    page = unescape((await logged_in.get(f"{BOOK}/{book.id}/history/{entry.action_id}/revert")).text)
+    assert "(nested too deep to record)" in page and '"digest"' not in page and "too_deep" not in page
+
+
+class MetaListBookAdmin(BookAdmin):
+    list_display = ["id", "title", "meta"]
+
+
+async def test_a_lone_surrogate_in_a_json_value_is_shown_replaced_and_kept(make_logged_in, book, adapter):
+    _sqlite_only()
+    client = make_logged_in(overrides={"models.Book": MetaListBookAdmin})
+    await Book.filter(id=book.id).update(meta=["a\ud800b"])
+    page = await client.get(f"{BOOK}/{book.id}/")
+    assert page.status_code == 200 and "a�b" in page.text
+    assert (await post_form(client, f"{BOOK}/{book.id}/", rendered_form(page))).status_code == 303
+    assert await _history(adapter, "models.Book", book.id) == [] and (await Book.get(id=book.id)).meta == ["a\ud800b"]
+    listing = await client.get(f"{BOOK}/")
+    assert listing.status_code == 200 and "a\\ud800b" in listing.text
+    export = await client.get(f"{BOOK}/export.csv")
+    assert export.status_code == 200 and "a\\ud800b" in export.content.decode("utf-8-sig")
+    data = {**rendered_form(page), "title": "Renamed"}
+    assert (await post_form(client, f"{BOOK}/{book.id}/", data)).status_code == 303
+    history = await client.get(f"{BOOK}/{book.id}/history")
+    assert history.status_code == 200 and (await Book.get(id=book.id)).meta == ["a\ud800b"]

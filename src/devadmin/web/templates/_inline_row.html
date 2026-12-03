@@ -1,0 +1,6 @@
+<tr class="inline-row{% if row.has_error %} has-error{% endif %}">
+  {% for field in row.fields %}<td>{% include "_field.html" %}</td>{% endfor %}
+  {% if inline.deletable %}<td class="inline-delete">{% if row.delete_name %}<label class="check"><input type="checkbox" name="{{ row.delete_name }}" value="1"{% if row.delete %} checked{% endif %}><span class="visually-hidden"> Delete {{ inline.singular }} #{{ row.key }}</span></label>{% endif %}</td>{% endif %}
+  <td class="inline-open">{% if row.marker_name %}<input type="hidden" name="{{ row.marker_name }}" value="1" autocomplete="off">{% endif %}{% if row.key_name %}<input type="hidden" name="{{ row.key_name }}" value="{{ row.key }}" autocomplete="off">{% endif %}{% if row.link %}<a href="{{ row.link }}">Open</a>{% endif %}</td>
+</tr>
+{% if row.error %}<tr class="inline-row-error"><td colspan="{{ inline.columns }}"><p class="field-error" role="alert">{{ row.error }}{% if row.error_link %} <a href="{{ row.error_link }}">Open its delete page</a>{% endif %}</p></td></tr>{% endif %}

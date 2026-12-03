@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from tortoise import Tortoise, connections
 
-from devadmin import AdminConfig, ModelAdmin, create_admin
+from devadmin import AdminConfig, Inline, ModelAdmin, create_admin
 from devadmin.adapters.tortoise import TortoiseAdapter
 from tests.app.admin import BookAdmin
 from tests.app.models import Account, Author, Book, Publisher, Review, Status, Tag
@@ -30,7 +30,34 @@ admin = create_admin(
         timezone="Asia/Tashkent",
     )
 )
-admin.state.devadmin.site.register("models.Book")(BookAdmin)
+
+
+class ReviewInline(Inline):
+    model = "models.Review"
+    fields = ["rating", "body"]
+    extra = 0
+
+
+class DemoBookAdmin(BookAdmin):
+    list_filter = ["status", "author"]
+    inlines = [ReviewInline]
+
+
+admin.state.devadmin.site.register("models.Book")(DemoBookAdmin)
+
+
+class BookInline(Inline):
+    model = "models.Book"
+    fields = ["title", "isbn", "price", "status", "published_on", "publisher"]
+    ordering = ["title"]
+
+
+class AuthorAdmin(ModelAdmin):
+    search_fields = ["=id", "name"]
+    inlines = [BookInline]
+
+
+admin.state.devadmin.site.register("models.Author")(AuthorAdmin)
 
 
 class PublisherAdmin(ModelAdmin):

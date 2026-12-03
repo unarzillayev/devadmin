@@ -180,8 +180,6 @@ def test_delete_keeps_the_before_row(book_info, book_fields):
         (7, 7),
         ("text", "text"),
         (1.5, 1.5),
-        (float("nan"), "nan"),
-        (float("inf"), "inf"),
         (Decimal("9.90"), "9.90"),
         (datetime(2026, 1, 2, 3, 4, 5), "2026-01-02T03:04:05"),
         (datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=5))), "2026-01-02T03:04:05+05:00"),
@@ -402,9 +400,20 @@ def test_action_record_holds_its_fields():
     assert (record.actor_id, record.kind, record.source, record.meta) == ("1", "update", "panel", {})
 
 
-def test_nan_is_stored_as_text(json_field):
-    encoded = encode_value(float("nan"), json_field)
-    assert isinstance(encoded, str) and not math.isfinite(float(encoded))
+def test_nan_of_a_float_field_is_stored_as_text():
+    float_field = _field("ratio", FieldType.FLOAT, nullable=True)
+    for value, text in ((float("nan"), "nan"), (float("inf"), "inf")):
+        encoded = encode_value(value, float_field)
+        assert encoded == text and not math.isfinite(float(encoded))
+
+
+def test_a_json_value_holding_nan_or_infinity_is_stored_as_a_marker(json_field):
+    from devadmin.history.encoding import NonFinite
+
+    for value in (float("nan"), [1, float("inf")], {"a": [float("-inf")]}):
+        encoded = encode_value(value, json_field)
+        assert isinstance(encoded, NonFinite) and encoded["non_finite"] is True
+    assert encode_value([1.5], json_field) == [1.5]
 
 
 def test_too_deep_structure_still_encodes(json_field):
@@ -595,3 +604,32 @@ def test_encode_links_sorts_by_key_and_drops_repeats():
     ]
     uuid = UUID("12345678-1234-5678-1234-567812345678")
     assert encode_links([(uuid, "u")]) == [{"pk": str(uuid), "repr": "u"}]
+
+
+def _deep(depth: int, inner=None) -> list:
+    value = [] if inner is None else inner
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+def test_the_too_deep_digest_cannot_be_forged_by_crafted_keys():
+    from devadmin.history.encoding import digest
+
+    assert digest({"a": "x", "b": "y"}) != digest({"a=str:'x';key:b": "y"})
+    assert digest(["a", "b"]) != digest(["ab"]) and digest([1]) != digest(["1"]) and digest({"1": 1}) != digest({1: 1})
+    assert digest({"a": [1]}) != digest({"a": 1}) and digest([[]]) != digest([[], []])
+
+
+def test_shared_sub_objects_are_neither_shallow_nor_cycles():
+    from devadmin.history.encoding import depth_exceeds, digest
+
+    shared = _deep(60)
+    deep_second = [shared, [_deep(50, [shared])]]
+    deep_first = [[_deep(50, [shared])], shared]
+    assert depth_exceeds(deep_second) and depth_exceeds(deep_first)
+    copy = _deep(60)
+    assert digest([shared, shared]) == digest([shared, copy])
+    looped: list = []
+    looped.append(looped)
+    assert not depth_exceeds(looped) and digest(looped) != digest([[]])

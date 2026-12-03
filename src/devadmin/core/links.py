@@ -15,13 +15,40 @@ MAX_KEY_TEXT = 1000
 MAX_RECORDED_LINKS = 20_000
 SHOWN_BAD_KEYS = 5
 TOO_MANY = f"More than {MAX_LINKS} links: too many to edit here."
-NO_ROOM = "Too many links in this form to edit them all here; save the other link fields first."
+NO_ROOM = "This form has too many inputs to edit these links here. Removing links from the fields above, saving and reloading the page lets you edit them."
 OVER_LIMIT = f"At most {MAX_LINKS} links can be set here."
+
+
+@dataclass
+class Claim:
+    need: int
+    unit: int = 1
+    limit: int = 0
+    shares: bool = True
+    fits: bool = False
+    room: int = 0
+
+
+def allot(budget: int, claims: list[Claim]) -> None:
+    used = 0
+    admitted = []
+    for claim in claims:
+        claim.fits = used + claim.need <= budget
+        claim.room = 0
+        if claim.fits:
+            used += claim.need
+            admitted.append(claim)
+    sharing = [claim for claim in admitted if claim.shares]
+    if not sharing:
+        return
+    share = max(budget - used, 0) // len(sharing)
+    for claim in sharing:
+        claim.room = max(0, min(claim.limit, share // max(claim.unit, 1)))
 
 
 def room_message(room: int) -> str:
     if room == 0:
-        return "No more links can be added to this field in this form; save the form first."
+        return "This form cannot hold more links for this field. Removing links, saving and reloading the page leaves room for more."
     return f"At most {room} link{'' if room == 1 else 's'} can be added to this field in one save."
 
 

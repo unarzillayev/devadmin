@@ -3,6 +3,8 @@ from typing import Any
 from devadmin.adapters.base import FieldInfo, ModelInfo
 from devadmin.history.encoding import (
     SENSITIVE,
+    NonFinite,
+    TooDeep,
     encode_row,
     encode_value,
     is_nan,
@@ -54,8 +56,15 @@ def build_change(
         snapshot.update(_links_deleted(links_before or {}, fields, sensitive))
     else:
         snapshot = encode_row(after, fields, sensitive, fk_reprs_after)
+    flags: dict[str, set[str]] = {}
+    for name, value in snapshot.items():
+        flags.setdefault(name, set()).update(_flags(value))
+    for name, entry in changes.items():
+        if isinstance(entry, dict):
+            for side in ("old", "new"):
+                flags.setdefault(name, set()).update(_flags(entry.get(side)))
     field_labels = {
-        field.name: _field_label(field, sensitive)
+        field.name: _field_label(field, sensitive, flags.get(field.name, set()))
         for field in fields
         if field.name in snapshot or (op != "delete" and field.name in changes)
     }
@@ -70,10 +79,20 @@ def build_change(
     )
 
 
-def _field_label(field: FieldInfo, sensitive: set[str]) -> dict[str, Any]:
+def _flags(value: Any) -> set[str]:
+    if isinstance(value, TooDeep):
+        return {"too_deep"}
+    if isinstance(value, NonFinite):
+        return {"non_finite"}
+    return set()
+
+
+def _field_label(field: FieldInfo, sensitive: set[str], flags: set[str] | None = None) -> dict[str, Any]:
     label: dict[str, Any] = {"label": field.label, "type": field.type.value}
     if field.name in sensitive:
         label["sensitive"] = True
+    for flag in sorted(flags or ()):
+        label[flag] = True
     return label
 
 
@@ -153,6 +172,10 @@ def _same(old: Any, new: Any, field: FieldInfo) -> bool:
     if is_nan(old) or is_nan(new):
         return is_nan(old) and is_nan(new)
     try:
-        return bool(old == new)
+        if old == new:
+            return True
     except Exception:
         return encode_value(old, field) == encode_value(new, field)
+    if isinstance(old, (dict, list)) and isinstance(new, (dict, list)):
+        return encode_value(old, field) == encode_value(new, field)
+    return False

@@ -1,7 +1,6 @@
 import json
-from collections.abc import Iterator, Mapping
-from copy import deepcopy
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from starlette.requests import Request
@@ -19,6 +18,8 @@ from devadmin.core.links import (
     NO_ROOM,
     OVER_LIMIT,
     TOO_MANY,
+    Claim,
+    allot,
     bad_keys_message,
     key_text,
     missing_keys_message,
@@ -30,7 +31,7 @@ from devadmin.core.links import (
 )
 from devadmin.core.listing import BadRequest, scoped_rows
 from devadmin.core.options import ModelAdmin
-from devadmin.history.encoding import encode_links, safe_text
+from devadmin.history.encoding import copy_tree, encode_links, safe_text
 from devadmin.history.records import ChangeRecord
 from devadmin.history.render import printable_line
 from devadmin.web.deps import Ctx, ctx_of, parse_key
@@ -38,6 +39,8 @@ from devadmin.web.deps import Ctx, ctx_of, parse_key
 BATCH = 500
 HISTORY_LINKS = 2 * MAX_LINKS
 SHOWN_PREFIX = "_shown."
+NOT_EDITABLE = "You cannot choose rows of the model it links to."
+STALE_FIELD = "Nothing was saved, because this field cannot be edited here any more: {reason} Reload the page."
 
 
 def shown_name(name: str) -> str:
@@ -143,6 +146,34 @@ async def link_sets(ctx: Ctx, model_key: str, pk: Any, fields: list[FieldInfo]) 
     return sets
 
 
+async def link_sets_many(ctx: Ctx, model_key: str, pks: list[Any], fields: list[FieldInfo]) -> list[dict[str, Any]]:
+    schema = LazySchema(ctx.adapter)
+    model = schema.model(model_key)
+    sets: list[dict[str, Any]] = [{} for _ in pks]
+    texts = [key_text(pk) for pk in pks]
+    for info in fields:
+        if info.relation is None:
+            continue
+        limit = len(pks) * (HISTORY_LINKS + 1)
+        pairs = await ctx.adapter.read_links(model, info.name, pks, "owner", limit) if pks else []
+        if len(pairs) >= limit:
+            for index, pk in enumerate(pks):
+                sets[index].update(await link_sets(ctx, model_key, pk, [info]))
+            continue
+        by_owner: dict[str, list[Any]] = {}
+        for owner, target in pairs:
+            by_owner.setdefault(key_text(owner), []).append(target)
+        shown = [target for targets in by_owner.values() if len(targets) <= HISTORY_LINKS for target in targets]
+        names = await names_of(ctx, schema, info.relation.target, shown)
+        for index, text in enumerate(texts):
+            targets = by_owner.get(text, [])
+            if len(targets) > HISTORY_LINKS:
+                sets[index][info.name] = {"count": HISTORY_LINKS + 1}
+            else:
+                sets[index][info.name] = encode_links([(key, names.get(key_text(key))) for key in targets])
+    return sets
+
+
 @dataclass
 class LinkState:
     info: FieldInfo
@@ -152,6 +183,7 @@ class LinkState:
     names: dict[str, str] = field(default_factory=dict)
     blocked: str | None = None
     room: int = 0
+    fixed: bool = False
 
     @property
     def hidden(self) -> list[Any]:
@@ -167,18 +199,21 @@ def link_form_fields(fields: list[FormField]) -> list[FormField]:
 
 
 async def load_states(
-    request: Request, admin: BoundAdmin, obj: Any | None, fields: list[FormField]
+    request: Request,
+    admin: BoundAdmin,
+    obj: Any | None,
+    fields: list[FormField],
+    claims: Sequence[Claim] = (),
 ) -> dict[str, LinkState]:
     ctx = ctx_of(request)
     schema = LazySchema(ctx.adapter)
     states: dict[str, LinkState] = {}
     others = sum(1 for form_field in fields if not form_field.readonly and form_field.info.type is not FieldType.M2M)
     budget = FORM_FIELDS - FORM_MARGIN - others
-    used = 0
-    editable: list[LinkState] = []
+    pending: list[tuple[LinkState, Claim]] = []
     for form_field in link_form_fields(fields):
         info = form_field.info
-        state = LinkState(info, link_target(request, info), target_key(schema, info))
+        state = LinkState(info, link_target(request, info), target_key(schema, info), fixed=form_field.readonly)
         if obj is not None:
             pk = ctx.adapter.pk_of(obj)
             pairs = await ctx.adapter.read_links(admin.info.model, info.name, [pk], "owner", MAX_LINKS + 1)
@@ -189,17 +224,14 @@ async def load_states(
         if state.target is not None and state.current:
             state.names = await choosable(request, state.target, state.current)
         if not form_field.readonly and state.editable:
-            need = LINK_INPUTS + len(state.names)
-            if used + need > budget:
-                state.blocked = NO_ROOM
-            else:
-                used += need
-                editable.append(state)
+            pending.append((state, Claim(LINK_INPUTS + len(state.names), 1, MAX_LINKS - len(state.current))))
         states[info.name] = state
-    if editable:
-        share = max(budget - used, 0) // len(editable)
-        for state in editable:
-            state.room = max(0, min(MAX_LINKS - len(state.current), share))
+    allot(budget, [claim for _, claim in pending] + list(claims))
+    for state, claim in pending:
+        if claim.fits:
+            state.room = claim.room
+        else:
+            state.blocked = NO_ROOM
     return states
 
 
@@ -225,11 +257,21 @@ def _shown(form: Any, name: str) -> list[str] | None:
         return None
     try:
         value = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(value, list) or len(value) > MAX_LINKS or not all(isinstance(item, str) for item in value):
         return None
     return list(dict.fromkeys(value))
+
+
+def _edited(form: Any, name: str, state: LinkState) -> bool:
+    values = [value for value in form.getlist(name) if not isinstance(value, str) or value.strip() != ""]
+    if not form.getlist(name):
+        return False
+    posted = _shown(form, name)
+    if posted is None:
+        return False
+    return set(values) != set(posted)
 
 
 def shown_value(texts: list[str]) -> str:
@@ -243,7 +285,11 @@ async def check_links(
     for form_field in link_form_fields(fields):
         name = form_field.info.name
         state = states.get(name)
-        if form_field.readonly or state is None or not state.editable:
+        if state is None or state.fixed:
+            continue
+        if form_field.readonly or not state.editable:
+            if _edited(form, name, state):
+                check.errors[name] = STALE_FIELD.format(reason=state.blocked or NOT_EDITABLE)
             continue
         known = {key_text(key): key for key in state.current}
         submitted = read_submitted(list(form.getlist(name)), state.key, known)
@@ -320,7 +366,13 @@ def _stored_count(count: int) -> int:
     return count if count <= MAX_LINKS else 0
 
 
-async def deleted_links(ctx: Ctx, rows: Mapping[str, list[Any]]) -> DeletedLinks:
+@dataclass
+class LinkBudget:
+    used: int = 0
+    unrecorded: list[tuple[str, str]] = field(default_factory=list)
+
+
+async def deleted_links(ctx: Ctx, rows: Mapping[str, list[Any]], budget: LinkBudget | None = None) -> DeletedLinks:
     schema = LazySchema(ctx.adapter)
     found = DeletedLinks()
     links = [link for link in ctx.adapter.link_fields() if link.removed_with_ends]
@@ -343,7 +395,7 @@ async def deleted_links(ctx: Ctx, rows: Mapping[str, list[Any]]) -> DeletedLinks
             mark = (job.key, safe_text(pk))
             totals[mark] = totals.get(mark, 0) + _stored_count(job.counts.get(key_text(pk), 0))
     admitted: set[tuple[str, str]] = set()
-    used = 0
+    used = budget.used if budget is not None else 0
     for key, pks in rows.items():
         for pk in pks:
             mark = (key, safe_text(pk))
@@ -353,6 +405,9 @@ async def deleted_links(ctx: Ctx, rows: Mapping[str, list[Any]]) -> DeletedLinks
             else:
                 used += total
                 admitted.add(mark)
+    if budget is not None:
+        budget.used = used
+        budget.unrecorded.extend(found.unrecorded)
     for job in jobs:
         pks = [pk for pk in job.pks if (job.key, safe_text(pk)) in admitted]
         if not pks:
@@ -502,7 +557,12 @@ class LinkNames:
         return allowed is None or text in allowed
 
     def redact(self, change: ChangeRecord, fields: Mapping[str, FieldInfo]) -> ChangeRecord:
-        copied = deepcopy(change)
+        copied = replace(
+            change,
+            changes=copy_tree(change.changes),
+            snapshot=copy_tree(change.snapshot),
+            field_labels=copy_tree(change.field_labels),
+        )
         for target, items in _link_targets(copied, fields):
             for item in items:
                 if not self.shown(target, safe_text(item["pk"])):

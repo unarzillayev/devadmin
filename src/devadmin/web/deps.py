@@ -2,11 +2,13 @@ import hashlib
 import logging
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from importlib import resources
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from itsdangerous import BadData, URLSafeTimedSerializer
 from jinja2 import Environment, PackageLoader, StrictUndefined, pass_context
+from markupsafe import Markup
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -17,7 +19,7 @@ from devadmin.auth import SESSION_COOKIE, Session, load_actor
 from devadmin.config import AdminConfig
 from devadmin.core.listing import scoped_rows
 from devadmin.core.site import BoundAdmin, Site
-from devadmin.core.values import parse_scalar
+from devadmin.core.values import encodable, parse_scalar
 from devadmin.history.service import History
 
 logger = logging.getLogger("devadmin")
@@ -236,12 +238,33 @@ def _url_global(context: Any, *parts: Any, **query: Any) -> str:
     return url(context["request"], *parts, **query)
 
 
+def _encodable(value: Any) -> Any:
+    if isinstance(value, Markup):
+        return Markup(encodable(str(value)))
+    if isinstance(value, str):
+        return encodable(value)
+    return value
+
+
 def make_templates() -> Environment:
     environment = Environment(
-        loader=PackageLoader("devadmin.web", "templates"), autoescape=True, undefined=StrictUndefined
+        loader=PackageLoader("devadmin.web", "templates"),
+        autoescape=True,
+        undefined=StrictUndefined,
+        finalize=_encodable,
     )
     environment.globals["url"] = _url_global
+    environment.globals["assets"] = _assets_version()
     return environment
+
+
+def _assets_version() -> str:
+    digest = hashlib.sha256()
+    static = resources.files("devadmin.web") / "static"
+    for name in sorted(entry.name for entry in static.iterdir() if entry.name.endswith((".css", ".js"))):
+        digest.update(name.encode())
+        digest.update((static / name).read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def _page(request: Request, template: str, status_code: int, ctx: Ctx | None, context: dict) -> HTMLResponse:

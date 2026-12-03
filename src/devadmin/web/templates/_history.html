@@ -5,6 +5,7 @@
   <span class="entry-kind kind-{{ entry.kind }}">{{ entry.kind }}</span>
   <span class="entry-source">{{ entry.source }}</span>
 </header>
+{% if entry.unreadable %}<p class="entry-unreadable" role="note">This entry could not be read.</p>{% endif %}
 {% if entry.summary %}<p class="entry-summary">{{ entry.summary }}{% if entry.ref_link %} <a class="entry-ref" href="{{ entry.ref_link }}">Show it</a>{% endif %}</p>{% endif %}
 {%- endmacro %}
 

@@ -37,6 +37,7 @@
   </tbody>
 </table>
 </div>
+{% if entry_links_note %}<p class="muted">{{ entry_links_note }}</p>{% endif %}
 {% if link_count %}<p class="muted">{{ "1 link" if link_count == 1 else link_count ~ " links" }} of the rows to restore will be put back.</p>{% endif %}
 {% if skipped_links %}
 <section class="related">

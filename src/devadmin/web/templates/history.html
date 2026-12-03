@@ -52,6 +52,15 @@
   <p class="muted">No field values were recorded.</p>
   {% endif %}
   {% endfor %}
+  {% if entry.lines %}
+  <p class="entry-note">Changes to related rows in the same save:</p>
+  <ul class="change-lines">
+    {% for line in entry.lines %}
+    <li class="change-line op-{{ line.op }}"><span class="op">{{ line.op }}</span> <span class="model">{{ line.model }}</span> {% if line.link %}<a href="{{ line.link }}">{{ line.text }}</a>{% else %}<span class="object-key">{{ line.text }}</span>{% endif %}</li>
+    {% endfor %}
+    {% if entry.more %}<li class="change-more">and {{ entry.more }} more</li>{% endif %}
+  </ul>
+  {% endif %}
 </article>
 {% else %}
 <p class="muted">{{ "No history recorded." if page == 1 else "No entries on this page." }}</p>

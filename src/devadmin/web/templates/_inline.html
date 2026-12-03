@@ -1,0 +1,20 @@
+<section class="inline-group" id="{{ inline.prefix }}" aria-labelledby="{{ inline.prefix }}-title" data-inline="{{ inline.prefix }}">
+  <h2 id="{{ inline.prefix }}-title">{{ inline.label }}</h2>
+  {% if inline.error %}<p class="field-error inline-error" role="alert">{{ inline.error }}</p>{% endif %}
+  {% for message in inline.errors %}<p class="field-error inline-error" role="alert">{{ message }}</p>{% endfor %}
+  {% if inline.note %}<p class="hint inline-note">{{ inline.note }}{% if inline.list_link %} <a href="{{ inline.list_link }}">{{ inline.list_text }}</a>{% endif %}</p>{% endif %}
+  {% if inline.editable %}<input type="hidden" name="{{ inline.total_name }}" value="{{ inline.total }}" autocomplete="off" data-inline-total>{% endif %}
+  <div class="inline-scroll">
+  <table class="inline-rows">
+    <thead><tr>{% for label in inline.headers %}<th scope="col">{{ label }}</th>{% endfor %}{% if inline.deletable %}<th scope="col" class="inline-delete">Delete</th>{% endif %}<th scope="col" class="inline-open"><span class="visually-hidden">Open</span></th></tr></thead>
+    <tbody data-inline-rows>
+    {% for row in inline.rows %}{% include "_inline_row.html" %}{% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if not inline.rows %}<p class="muted inline-empty">No {{ inline.label|lower }}.</p>{% endif %}
+  {% if inline.template %}
+  {% set row = inline.template %}<template data-inline-template>{% include "_inline_row.html" %}</template>
+  <p class="inline-add"><button type="button" class="button" data-inline-add data-room="{{ inline.room }}" hidden>Add another {{ inline.singular }}</button><span class="hint" data-inline-full hidden>This form cannot hold more rows.</span></p>
+  {% endif %}
+</section>

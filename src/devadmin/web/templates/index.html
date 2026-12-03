@@ -36,6 +36,7 @@
         <p class="recent-line op-{{ entry.kind }}"><span>{{ entry.summary or entry.kind }}</span></p>
         {% endfor %}
         {% if entry.more %}<p class="recent-more">and {{ entry.more }} more</p>{% endif %}
+        {% if entry.unreadable %}<p class="entry-unreadable" role="note">This entry could not be read.</p>{% endif %}
         <p class="recent-meta"><time datetime="{{ entry.iso }}">{{ entry.date }}</time> <span>{{ entry.actor }}</span></p>
       </li>
       {% endfor %}

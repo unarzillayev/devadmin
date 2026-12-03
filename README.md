@@ -11,6 +11,7 @@ The core does not depend on an ORM. It ships one adapter, for Tortoise ORM.
 
 - [Requirements and install](#requirements-and-install)
 - [Quick start](#quick-start)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Configuration reference](#configuration-reference)
 - [Customising a model](#customising-a-model)
 - [How the panel writes](#how-the-panel-writes)
@@ -19,6 +20,7 @@ The core does not depend on an ORM. It ships one adapter, for Tortoise ORM.
 - [History](#history)
 - [Access and security](#access-and-security)
 - [Command line](#command-line)
+- [Large tables](#large-tables)
 - [Limitations](#limitations)
 - [Development](#development)
 
@@ -150,6 +152,37 @@ The session cookie is `Secure` by default, so the browser returns it only over H
 exception for `localhost`). To use the panel over plain HTTP on another host, pass
 `secure_cookies=False`.
 
+## Upgrading from 0.2
+
+Read this before you run 0.3 against the database of a 0.2 panel.
+
+- Many-to-many fields declared on a model are now editable in the add and change forms, by anyone who
+  may change the object. To keep the 0.2 behaviour for a field, list it in `readonly_fields` or
+  `exclude` of that model's `ModelAdmin`.
+- An overridden `save_model` is now also called for a save that changes only many-to-many links, with
+  an empty `data` mapping; see [Hooks](#hooks). A method that refuses or audits writes therefore sees
+  link edits too.
+- Browser tabs that were open on a 0.2 panel must be reloaded once after the upgrade. From 0.3 on a tab
+  reloads itself when the panel's static files changed; see [Network and requests](#network-and-requests).
+- An adapter written outside this package must provide the new methods `link_fields`, `count_links`,
+  `read_links`, `add_links` and `remove_links`.
+- Do not serve a database that 0.3 has written with 0.2 again. Nothing crashes, but 0.2 shows changes of
+  links as raw JSON, shows the change without fields that an inline save records for its object as an
+  empty change, and cannot restore some deletes that 0.3 recorded.
+- Pages that start beyond row 10 000 (page × rows per page) of a list, Recent actions or an object's
+  history answer 400 with a message to narrow the search or the filters. 0.2 allowed up to row 1 000 000,
+  so a bookmarked deep page URL now fails.
+- A list with a search or a filter (including `get_queryset_filters`) counts at most
+  `exact_count_threshold` rows; beyond that it shows "more than N rows" with previous/next links instead
+  of page numbers and an exact total.
+- A restore page refuses a delete entry whose action has more than `max_cascade_rows` + 1000 changes
+  (more than any delete made through the panel records); see
+  [Restoring a deleted object](#restoring-a-deleted-object).
+- An inline whose foreign key has no index logs a warning at startup; see [Large tables](#large-tables).
+- An adapter written outside this package must also provide `count_up_to`, `restore_many`,
+  `set_many_if`, `add_links_many` and `fk_reprs_many`, and its history store `actions`, `change_count`,
+  the `per_action` argument of `recent` and the `only` argument of `action`.
+
 ## Configuration reference
 
 Configuration is a Python object, not environment variables: your project reads its own settings and
@@ -176,8 +209,8 @@ passes the values in.
 | `sensitive_patterns` | `tuple[str, ...]` | `("password", "secret", "token", "hash")` | A field whose name contains one of these (case-insensitive) is sensitive. |
 | `session_seconds` | `int` | `28800` | Session lifetime in seconds (8 hours). |
 | `secure_cookies` | `bool` | `True` | Marks the panel's cookies `Secure`. |
-| `exact_count_threshold` | `int` | `100_000` | Above this estimated row count an unfiltered list shows "about N rows" and previous/next links instead of page numbers. Estimates come from PostgreSQL only. |
-| `max_cascade_rows` | `int` | `1000` | Largest number of related rows a delete may affect. |
+| `exact_count_threshold` | `int` | `100_000` | Above this estimated row count an unfiltered list shows "about N rows" and previous/next links instead of page numbers. Estimates come from PostgreSQL only. A list with a search or a filter counts at most this many rows; above, it shows "more than N rows" with previous/next links. |
+| `max_cascade_rows` | `int` | `1000` | Largest number of related rows a delete may affect. A restore page refuses an action with more than this number plus 1000 changes. |
 | `max_export_rows` | `int` | `100_000` | Largest number of rows a CSV export may hold, at most `1_000_000`; a larger export is refused. See [Exporting a list](#exporting-a-list). |
 | `startup` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line before it works, to start your ORM. The web panel ignores it. |
 | `shutdown` | `Callable[[], Awaitable[None]] \| None` | `None` | Awaited by the command line afterwards. The web panel ignores it. |
@@ -291,6 +324,7 @@ another panel, does not leak in. A submodule counts once it is imported, for exa
 | `actions` | none | Names of methods decorated with `@action` (or such functions). Bulk "Delete selected" is built in and needs no entry. |
 | `transactional` | `False` | Runs an overridden `save_model`, `delete_model` and every action of the class inside one transaction with its history. See [How the panel writes](#how-the-panel-writes). |
 | `export` | `True` | `False` hides the "Export CSV" button of the list page and answers the export address with 404. See [Exporting a list](#exporting-a-list). |
+| `inlines` | none | `Inline` subclasses whose rows are edited on this model's form. See [Inlines](#inlines). |
 
 Without `label` and `label_plural`, the names come from the class name: `OrderItem` is "Order item" and
 "Order items", `Status` is "Status" and "Statuses". Given only `label`, the plural is made from it the
@@ -298,6 +332,7 @@ same way; given only `label_plural`, the singular still comes from the class nam
 non-empty strings; surrounding spaces are dropped. A method named `label` or `label_plural` stays a
 list column, as in 0.1.0, and does not set a name. In the same way, a method named `export` stays a
 list column or an action and does not turn the export off; `export` itself must be `True` or `False`.
+A method named `inlines` stays a list column or an action too and declares no inlines.
 
 A `SimpleFilter` subclass sets `title` and `parameter` and implements `lookups(request)`, which returns
 `(value, label)` pairs, and `filters(value)`, which returns a list of
@@ -319,7 +354,7 @@ returns a Starlette `Response`, the panel returns it; otherwise it redirects to 
 | `has_change_permission(request, obj=None)` | `True` | `False` with view permission shows the form read-only. |
 | `has_delete_permission(request, obj=None)` | `True` | `False` removes the delete page and "Delete selected". |
 | `get_queryset_filters(request)` | `[]` | A list of `Filter` applied to the list page and its CSV export, to the autocomplete of foreign keys and many-to-many fields that point at this model and to the rows such a field may be linked to, to the rows an action or "Delete selected" receives, and to the row the change, delete and history pages load by its key. A row outside these filters answers 404 there. |
-| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. Many-to-many links are never in `data`: the panel writes them itself after the method returns, and a save that changes only links does not call the method at all; see [Many-to-many fields](#many-to-many-fields). A revert writes through it like the change form; a restore does not (see [Restoring a deleted object](#restoring-a-deleted-object)). |
+| `save_model(request, obj, data, is_new)` | the panel saves | Replaces the panel's own save. `data` maps field names to Python values (a foreign key as the target's key). For an update, `obj` is the loaded row and `data` holds only the fields the user changed. For a create, `obj` is `None`, `data` holds the submitted fields, and the method must return the created object. Many-to-many links are never in `data`: the panel writes them itself after the method returns. A save that changes only links calls it as an update with an empty `data` (`is_new` false); see [Many-to-many fields](#many-to-many-fields). So guard side effects that must follow a real change with `if data:`, and do not call `Model.filter(...).update(**data)` with an empty `data`. A save through the parent's form that changes only [inline](#inlines) rows does not call the parent's `save_model`. A revert writes through it like the change form; a restore does not (see [Restoring a deleted object](#restoring-a-deleted-object)). A row created through an [inline](#inlines) gets the foreign key to its parent in `data`. |
 | `delete_model(request, obj)` | the panel deletes | Replaces the panel's own delete, called once per object. |
 
 For a model in `read_only_models` the panel replaces the add, change and delete permissions with a
@@ -360,17 +395,24 @@ shown or changed.
 - The form lists the rows currently linked, each with a checked box: uncheck a box to remove that link.
   Below the list, a search box finds rows of the target model with the same autocomplete as a foreign
   key (the target's `search_fields`, its `get_queryset_filters`, and view permission on it); choosing a
-  row adds it to the list, checked. Text left in the box without choosing a result is submitted as a
-  key and checked by the server like any other: the row with exactly that key is added, or, when there
-  is none, the row whose key is the text without its surrounding spaces. Without JavaScript the box is a
-  plain text input that works the same way, one key per save.
+  row adds it to the list, checked. Enter in the box picks the highlighted result and never submits the
+  form. Text left in the box without choosing a result is submitted as a key on Save, and the page says
+  so next to the box ("Will be added as key 2024 when you save, unless you pick a result."), or, when
+  the field has no room left in this form, shows the no-room text in its place; the server
+  checks it like any other: the row with exactly that key is added, or, when there is none, the row
+  whose key is the text without its surrounding spaces. Without JavaScript the box is a plain text input
+  that works the same way, one key per save.
 - The form submits the complete list of wanted keys, as a field repeated once per checked row, plus one
   empty entry that marks the field as submitted, and, in a hidden field, the keys of the linked rows the
   page showed. The panel applies only what this user changed relative to what the page showed: a row
   they unchecked is unlinked and a row they added is linked. A link someone else added after the page
   was loaded stays, a link someone else removed meanwhile is not added back, and an untouched form
-  writes nothing even when the links changed in between. The order of the list does not matter, a key
-  given twice counts once, and a POST that does not contain the field at all leaves the links alone.
+  writes nothing even when the links changed in between. When the hidden field is missing (a page from
+  an older version, or a client of its own), the links the user can currently see count as the ones the
+  page showed. After a validation error the page shows a link added meanwhile as checked and counts it
+  as shown, so that saving again keeps it unless it is unchecked. The order of the list does not
+  matter, a key given twice counts once, and a POST that does not contain the field at all leaves the
+  links alone.
 - A row may be added only when the user could choose it in the search box: its key must be of the
   target's key type, the row must exist, be inside the target's `get_queryset_filters`, and pass the
   target's `has_view_permission(request, obj)`. Otherwise the whole form is refused with an error on
@@ -383,11 +425,16 @@ shown or changed.
   refused with an error on the field.
 - A form is read with a limit of 1000 fields, so the page keeps every form it shows below that limit:
   the other fields of the form, a margin of 10, and per editable many-to-many field its checkboxes and
-  three more inputs count against it. A many-to-many field that does not fit is shown read-only and
-  says so. What is left is shared equally between the editable many-to-many fields as the number of
-  links each may gain in one save (never more than 500 minus its links). The search box stops adding
-  rows at that number and says so, and a save that adds more is refused with an error on the field
-  ("At most 326 links can be added to this field in one save."), with the rest of the form kept.
+  three more inputs count against it, and so do the rows of [inlines](#inlines). A many-to-many field
+  that does not fit is shown read-only and says so; removing links from the fields above it, saving
+  and reloading the page lets it be edited.
+  When a field the page showed as editable can no longer be edited at the time of the save (it lost its
+  room, or the user may no longer choose its rows) and the form changes its links, nothing is saved and
+  the field gets an error asking to reload the page. What is left is shared equally between the
+  editable many-to-many fields, as the number of links each may gain in one save (never more than 500
+  minus its links), and the inlines that may add rows. The search box stops adding rows at that number
+  and says so, and a save that adds more is refused with an error on the field ("At most 326 links can
+  be added to this field in one save."), with the rest of the form kept.
 - Links are written in the same transaction as the object's own save and its history entry. On the add
   form they are written after the object is created.
 - With an overridden `save_model`, `data` holds only the object's own fields. The panel writes the links
@@ -397,10 +444,186 @@ shown or changed.
   first on its own, as described in [How the panel writes](#how-the-panel-writes): a method that raises
   leaves the links unwritten, and if the database then refuses a link, the object stays saved, the
   links are not written, and the message says so.
-- A save that changes only links does not call an overridden `save_model`: the panel writes the links
-  and the history entry itself, in one transaction. Side effects you run in `save_model` do not happen
-  for such a save.
+- A save that changes only links calls an overridden `save_model` like any update, with the object and
+  an empty `data` (`is_new` false); its return value is ignored, as for any update. The links are
+  written after it returns, under the same rules as above: with `transactional = True` in one
+  transaction with it and the history entry; without it, the method runs first on its own and the links
+  and the history entry follow. A method that raises refuses the save: the links are not written,
+  nothing is recorded, and the form shows the error. The panel's own save writes no column of the
+  object for such a save, so automatic timestamps (`auto_now`) are not touched. An untouched form calls
+  nothing.
 - List pages and CSV exports are unchanged: a list column cannot be a many-to-many field.
+
+### Inlines
+
+An inline edits the rows of another model that point at this one, on this model's form: the items of
+an order on the order's page. Declare an `Inline` subclass and list it in `inlines`:
+
+```python
+from devadmin import Inline, ModelAdmin, register
+
+
+class ItemInline(Inline):
+    model = "models.OrderItem"
+    fields = ["product", "quantity", "price"]
+    extra = 2
+
+
+@register("models.Order")
+class OrderAdmin(ModelAdmin):
+    inlines = [ItemInline]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `model` | required | Key of the child model. It must be in the panel. |
+| `fk_name` | the child's only foreign key to this model | The foreign key that points at the parent. Required when the child has more than one; refused when it has none. |
+| `fields` | the child admin's form fields | Columns of a row, in this order. Each must be a field of the child admin's own form. The default leaves out the foreign key to the parent, many-to-many fields and fields of types the panel cannot edit. |
+| `exclude` | none | Fields removed from the row. |
+| `readonly_fields` | none | Fields shown but not editable. The child admin's own `readonly_fields` are read-only here too. |
+| `extra` | `1` | Blank rows offered for new children, from 0 to `max_num`. |
+| `max_num` | `50` | Most rows the inline shows and manages, from 1 to 500. |
+| `can_delete` | `True` | `False` removes the delete box of each row. |
+| `ordering` | primary key | Paths of the child, `"-"` prefix for descending; the primary key is added last. |
+| `label` | the child's plural label | Heading of the section. |
+
+The options are checked when the registry is built, like those of a `ModelAdmin`, with errors such as
+`ItemInline.fk_name: models.OrderItem has more than one foreign key to models.Order ('order', 'source_order'); name one`.
+A new row must be able to get every required field (not nullable, no default, not generated, not the
+foreign key to the parent). When the inline does not let the user set one, the panel logs a warning
+when it builds its registry (logger `devadmin`), for example `ItemInline [models.Order]: a new row needs
+'product', which the inline does not let the user set; ...`, and starts all the same: adding such a row
+then fails with the database's error on the form. There is no warning when the field may be filled
+elsewhere: the child admin overrides `save_model` or `has_add_permission`, the model overrides
+`save()` or has a `pre_save` handler, or the field is sensitive; nor when the child model or the parent
+model is in `read_only_models`.
+An inline of the model itself needs a real foreign key from the model to itself (a tree of
+categories, for example), and the parent row is never listed among its own children. A child whose
+foreign key is one-to-one is an inline of at most one row: `max_num` and `extra` are cut to 1. A
+foreign key that is the child's primary key cannot be an inline's key. Inlines cannot be nested, a
+row cannot hold a many-to-many field, and the same child cannot be an inline twice through the same
+foreign key; two inlines of one child through two foreign keys are fine. `max_num` times the inputs
+of a row (its editable fields plus a key, a row marker and a delete box) must fit in the form's 989 inputs.
+
+**The form.** On the change form each inline is a table under the object's own fields: a row per
+existing child, rendered by the same form engine as the child's own form, with a delete box and a link
+to the child's page, then `extra` blank rows. The add form shows only blank rows. The "Add another"
+button (static JavaScript) adds blank rows up to the room the form has; without JavaScript the `extra`
+rows still work. The inputs of a row are named `_inline<N>-<row>-<field>`, with `_pk` (the key of an
+existing row), `_row` (a hidden marker every row of the form carries) and `_delete` as the row's own
+inputs and `_inline<N>-total` as the number of rows, so inlines never collide, even two of the same
+child model. A row number below the total for which neither `_row` nor `_pk` was posted is skipped,
+so a stale total never creates rows, while a new row whose only inputs are unchecked boxes is still
+read. The management inputs are marked `autocomplete="off"` so that a browser does not restore them
+after a reload. When the form has no room for more rows, the section says "This form cannot hold more
+rows."
+
+**Permissions.** The child model's own admin class decides everything about its rows:
+
+- Without view permission on the child model the inline is not shown at all, and its inputs in a
+  POST are ignored.
+- Only rows inside the child's `get_queryset_filters` are listed, counted or touched. A row the user
+  may neither view nor change (`has_view_permission(request, obj)`, `has_change_permission(request,
+  obj)`) is not shown; the section says how many such rows it leaves out, as the child's list would
+  show them.
+- A row is editable when `has_change_permission(request, obj)` allows it, and has a delete box when
+  `can_delete` is on and `has_delete_permission(request, obj)` allows it. Blank rows are offered only
+  with `has_add_permission(request)`. A child model in `read_only_models`, or a parent the user may
+  only view, shows the rows without inputs.
+- Sensitive fields of the child are never shown or written; `readonly_fields` and fields left out of
+  the row are never written.
+- Saving needs change permission on the parent, as for any form. What a POST sends beyond what the
+  page offered is not read: an input of a read-only row or field, a delete box the page did not show,
+  a new row without add permission, and the foreign key to the parent, which the panel always sets to
+  this object. A key of a row that is not one of this object's listed rows (another parent's row, a
+  row outside the scope, a row deleted or moved meanwhile) refuses the whole save with an error at the
+  top of the section. A POST for an inline the page showed read-only, with more rows than `max_num`,
+  or with the same row twice, is refused the same way.
+
+**Saving.**
+
+- The object, its many-to-many links and the rows of every inline are written in one transaction:
+  first the object and its links, then for each inline its deletes, its changed rows and its new rows.
+  An error anywhere rolls all of it back; the form comes back with every row as submitted and the error
+  on its row and field.
+- Only what was changed is written. An existing row whose inputs equal what the page showed writes
+  nothing. A blank row is ignored while each of its inputs still equals the value the page rendered
+  in it (its default; for a select, the option shown as chosen): a new row is created only when at
+  least one of its inputs was changed. A form whose object, links and rows are all untouched writes
+  nothing and records nothing.
+- Each child is written through the same path as its own form: the panel's create and update, or the
+  child admin's `save_model` and `delete_model`. For a new row `data` holds the foreign key to the
+  parent as well. Such overridden hooks must be `transactional = True`, because they run inside the
+  inline save's transaction; a child admin that overrides `save_model` or `delete_model` without it is
+  refused at startup with a `ConfigError`, and so is a parent admin with `inlines` that overrides
+  `save_model` without it. Hooks an inline never calls are exempt: those of a child model in
+  `read_only_models`, every hook when the parent model is in `read_only_models`, and `delete_model`
+  when the inline has `can_delete = False`. A child `save_model` that returns no object refuses the
+  save with an error on that row.
+- A parent whose field the foreign key refers to is empty (a nullable `to_field`) has no rows in
+  that inline: the section says so and offers no inputs, and a new parent saved with that field empty
+  is refused when it would get rows.
+- The rows are those the panel loaded for this POST; inside the transaction it checks again that each
+  changed or deleted row still belongs to this object and is in the scope, and refuses the save
+  otherwise. Between the page and the POST the same rule as the form applies: the last write wins for
+  the fields of a row the user changed, and a field the user did not change is not written.
+- The message after the save says what happened, for example
+  `Order "A-1" was changed: 1 order item added and 2 order items changed.` A row whose
+  `delete_model` only changed it is reported as "changed by its delete routine", as history records it.
+
+**Deleting a row.** A row's delete box removes that one row and nothing else. When deleting it would
+also delete rows by cascade, set references in other rows to empty, or be blocked by rows that point
+at it (what the delete page would list), the save is refused with an error on that row that links to
+the child's own delete page, where these rows are shown. The links the database removes with the row
+(its many-to-many links and those pointing at it) are recorded in its delete entry, as the delete page
+records them, so a restore can put them back. A child admin's transactional `delete_model` is observed
+as on the delete page: a row that is gone is recorded as a delete, a row it changed (a soft delete) as
+an update.
+
+**History.** One save is one action, of kind `create` (add form) or `update` (change form), with one
+change per object: the object's own change, if any, and a create, update or delete for each row. Each
+change is an ordinary change of that child, so it appears on the child's history page and in Recent
+actions, where a viewer who may not view the child model sees its rows by model key and key only. The
+action's `meta` holds `"inline": {"model": <parent model key>, "pk": <parent key as text>}`.
+
+When the object itself did not change, the action also holds one change of the object with the
+operation `update`, no changed fields and an empty snapshot. It is how the object's own history finds
+the action without searching every action's `meta`; it says nothing about the object's values:
+
+- The object's history page lists every inline save of it in time order with its own entries, under
+  the same pagination: the object's own change, if any, and then "Changes to related rows in the same
+  save", one line per row created, changed or deleted, as Recent actions shows them (a row of a model
+  the viewer may not view by model key and key only, a line linking to that row's history). An action
+  that changed the object and its rows appears once, with both. These lines have no "Revert" or
+  "Restore" link; those stay on each row's own history page.
+- The change without fields is never shown as a change: not on the object's history page, not on
+  Recent actions (where it is not counted either), and not on a restore page, which does not count it
+  among the action's other changes. It has no "Revert" link, and its revert address answers 404.
+
+- An update of a row has its "Revert" link on the child's history page, and the object's update on
+  its own: each object has exactly one change in the action, so a revert writes only that object's
+  fields, under the rules of [Reverting a change](#reverting-a-change).
+- A row deleted through an inline can be restored from the child's history page or Recent actions.
+  Every row an inline save deletes was chosen by the user and deletes nothing else, so a restore
+  treats them all as chosen: the other rows deleted by the same save appear under "Deleted by the same
+  action, independently of it", never pre-checked, and nothing counts as "Removed with it". The updates
+  of an inline save are the user's edits, never references the delete cleared, so a restore never puts
+  them back; the page counts them as changes a restore does not touch. This applies to the whole
+  action, so rows that a parent's transactional `save_model` deleted in the same save are treated as
+  chosen too: a restore then only offers less, never more.
+
+**Bounds.**
+
+- A parent with more children than `max_num` shows the first `max_num` read-only with a note and a
+  link to the child's list, filtered by this object when the child admin's `list_filter` has the
+  foreign key.
+- Inlines share the form's 1000-field limit with the object's fields and many-to-many fields (see
+  [Many-to-many fields](#many-to-many-fields)). After the object's fields and the many-to-many fields,
+  each inline in order needs one input for its row count, per editable row its editable fields, its
+  key, its row marker and its delete box, and per blank row its editable fields and its row marker. An inline that does not fit is shown read-only and says
+  so. What is left is shared between the many-to-many fields and the inlines that may add rows, so a
+  form the panel rendered, filled up to every room it offers, is always read. The "Add another" button
+  stops at that room.
 
 ### Validation
 
@@ -418,7 +641,8 @@ Read this before you let the panel touch production data.
 - An untouched Save writes nothing and records nothing. Only fields the user actually changed are
   written, and only the many-to-many links that were added or removed.
 - The panel's own create and update, and the history entry for it, commit in one transaction, or
-  neither does.
+  neither does. A form with [inlines](#inlines) writes the object, its links and the rows of every
+  inline in that one transaction.
 - For an ordinary model the adapter writes only the changed columns. A model with its own `save()`
   method or a `pre_save` handler is saved whole, because such code may change other columns; for those
   models a concurrent change to another column of the same row can be overwritten, as with any full ORM
@@ -490,6 +714,8 @@ Read this before you let the panel touch production data.
 - There is no row lock. Rows another transaction creates between the check and the delete are removed
   by the database's cascade without a history record.
 - "Delete selected" on the list page uses the same flow for the whole selection.
+- The delete box of an [inline](#inlines) row deletes only that row: when the delete page would list
+  related rows for it, the save is refused and points to that page.
 
 ### With an overridden `delete_model`
 
@@ -598,7 +824,8 @@ An entry is one action with one change per affected object.
 - Each change: model key, primary key as text, the object's text representation, the operation
   (`create`, `update` or `delete`), the changed fields with their old and new values, a snapshot of the
   full row (after a create or update, before a delete), and the label and type of every field at the
-  time of writing.
+  time of writing. The one exception is the change without fields that an [inline](#inlines) save
+  records for its object when only the rows changed.
 
 Values are stored in a JSON form that describes itself: decimals and dates as strings, enums as value
 and label, foreign keys as the target's key and text, so they still read correctly after the target is
@@ -618,7 +845,29 @@ Many-to-many links are stored in the same JSON columns; the tables are unchanged
 - One delete stores at most 20 000 linked rows in all, both sides together, objects in the order the
   delete handles them (the selected objects first, then the rows removed by cascade). The links of an
   object that would go past that are not stored at all, and the delete action's `meta` lists such
-  objects as `"links_unrecorded": [[<model key>, <key as text>], ...]`.
+  objects as `"links_unrecorded": [[<model key>, <key as text>], ...]`. All rows deleted by one
+  [inline](#inlines) save share this limit, as one delete.
+- A value nested more than 100 levels deep (a JSON field, typically) is not stored. The entry stores
+  `{"too_deep": 100, "digest": <SHA-256 of the value>}` instead, marks the field `too_deep` in its field
+  labels, and history pages show it as "(nested too deep to record)". Two such values still compare by
+  their digest, so a change is recorded, without its values. A revert or restore cannot write such a
+  value back: a revert leaves the field out, and a restore leaves it empty or at its default (refused
+  when the field is required). A form refuses JSON nested more than 100 levels deep with
+  "JSON nested more than 100 levels deep cannot be saved.".
+- A JSON value holding `NaN`, `Infinity` or `-Infinity` (which host code can store, and which a value
+  such as `1e400` becomes) is not stored either: JSON cannot carry these numbers exactly. The entry
+  stores `{"non_finite": true, "digest": ...}`, marks the field `non_finite`, and the pages show
+  "(holds NaN or Infinity; not recorded)". A revert leaves the field out and a restore leaves it empty
+  or at its default, as for a value nested too deep.
+- The digest describes the structure and the type of every value, so different values never share
+  one; a sub-object used twice counts at each place, and a value that contains itself does not loop.
+- A history row whose JSON cannot be read (malformed or empty text, a number with more digits than
+  Python reads) is still listed, marked "This entry could not be read.", without its values and without
+  "Revert" or "Restore" links; its revert and restore addresses answer 404. The rest of the page is
+  shown as usual, and `purge-history` deletes such rows like any other. A page judges only the rows it
+  reads: Recent actions and the home page read the first changes of each action (see
+  [History pages](#history-pages)), an object's history page and the revert page read that object's
+  changes, and the restore page reads the whole action.
 - A delete entry also stores the links that pointed at the object from fields of other models, in its
   `changes` (which a delete entry otherwise leaves empty), as `"linked_from": [{"model": <model key>,
   "field": <field name>, "rows": [{"pk": ..., "repr": ...}]}]`, one item per such field, with
@@ -660,6 +909,12 @@ removes from the form still appear in history. Use `sensitive_patterns` to hide 
   panel user. Action summaries written by host code and other users' display names are visible there
   to all of them. It decides by model-level view permission only, so the display text of a row hidden
   by an object-level rule or by `get_queryset_filters` can appear there; its link then answers 404.
+- Recent actions lists 50 actions per page with the first 20 changes of each, the home page the
+  first 3, followed by "and N more" with the true number. They read at most one change more per action
+  than they show (plus the change without fields of an inline save), and count the rest without
+  reading it, so an action with thousands of changes costs as little as a small one. An object's
+  history page reads the inline saves it lists the same way, in one query for the page. Pages that
+  start beyond row 10 000 answer 400; see [Large tables](#large-tables).
 
 ### Reverting a change
 
@@ -721,6 +976,12 @@ tab) redirects to the row with a message that it already exists. The history of 
 404 for an admin class that overrides `has_view_permission` or `get_queryset_filters` (see
 [History pages](#history-pages)), so such objects cannot be restored from the panel.
 
+The restore page reads every change of the delete action, so it refuses, with status 400 and a message,
+an action with more than `max_cascade_rows` + 1000 changes: "That action changed N rows, more than the
+M a restore can handle here, so it cannot be restored from the panel." A delete made through the panel
+never records that many (at most 1000 selected objects plus `max_cascade_rows` related rows); such
+actions come from your own code, and their rows are restored with a script.
+
 - The confirmation page shows the values the restore will write, from the snapshot the delete stored,
   with the original primary key. Values are restored as they were stored, under the same checks and
   the same exactness as a revert. This includes the values of fields the add form does not let you
@@ -764,6 +1025,8 @@ tab) redirects to the row with a message that it already exists. The history of 
     rows removed with it, and the other rows listed under "Deleted by the same action, independently
     of it", which is the only way out of rows that point at each other in a circle. It is always an
     explicit click, never a pre-checked box. When nothing can work, there is no button.
+  - A delete made through an [inline](#inlines) counts every row that save deleted as chosen by the
+    user, and its updates as edits rather than cleared references.
   - "No other rows were changed by that action." appears only when the action changed nothing else.
     Changes of that action that a restore does not undo, such as updates that are not cleared
     references, are counted on the page instead.
@@ -790,8 +1053,11 @@ tab) redirects to the row with a message that it already exists. The history of 
   column (`... WHERE <field> IS NULL`). It does not load the row into a model or call its `save()`,
   and no `pre_save` or `post_save` handler runs, the same as when the database cleared it.
 - Restored rows are inserted through the model like the add form's rows, so a model's own `save()`
-  and its `pre_save` and `post_save` handlers do run for them. A reference that closes a circle (see
-  below) is set right after the inserts with an ordinary save of that row, which runs them too.
+  and its `pre_save` and `post_save` handlers do run for them: rows of such a model are saved one by
+  one. Rows of a model without them are inserted in batches, one statement per model and dependency
+  level, so a restore costs a number of queries that grows with the models and fields involved, not
+  with the rows. A reference that closes a circle (see below) is set right after the inserts with an
+  ordinary save of that row, which runs them too.
 - Rows are inserted parents first. A row that refers to itself is inserted as it was. Rows that refer
   to each other in a circle are inserted with one of those references empty, and the reference is set
   right after, in the same transaction; that reference must be nullable, otherwise the restore is
@@ -810,9 +1076,10 @@ tab) redirects to the row with a message that it already exists. The history of 
   submitted fields of a new row, not a key it must keep, and a hook that ignored the key would create
   a different row and break every reference to the old one. A model whose class overrides
   `save_model` is therefore not restored from the panel.
-- On PostgreSQL, when a restored key is at or beyond the next value of the key's sequence (a serial or
-  identity column), the sequence is moved past it in a single `setval` statement that never moves it
-  backwards, so that the next insert does not collide. The check needs `USAGE` on the sequence, which
+- On PostgreSQL, when the highest key restored into a model is at or beyond the next value of the key's
+  sequence (a serial or identity column), the sequence is moved past it in a single `setval` statement
+  that never moves it backwards, so that the next insert does not collide. This happens once per model
+  and restore. The check needs `USAGE` on the sequence, which
   an application role normally has. Moving the sequence needs `SELECT` and `UPDATE` on it. If the
   database refuses either step, the restore is refused and nothing is written. The message gives the
   database's own reason, and names the missing privilege as the likely cause when the database reports
@@ -837,7 +1104,10 @@ tab) redirects to the row with a message that it already exists. The history of 
     key, with the reason. It never blocks the restore. The message after the restore says how many
     links were put back.
   - The value table shows each field's recorded links. For a delete entry without link data (written by
-    0.1 or 0.2) it says "Links were not recorded for this entry, so they are not restored."; links
+    0.1 or 0.2) it says "Links were not recorded for this entry, so they are not restored."; and when
+    any row the page lists (this object, the rows removed with it or the other rows of the action)
+    belongs to a model with many-to-many fields, or is linked to by one, the page also says "Links were
+    not recorded for this entry, so any many-to-many links of the rows to restore are not put back."; links
     recorded only as a number, and the links of an object listed in `links_unrecorded`, are not
     restored either, and the page says so.
   - A row that links to a restored row from another model is never taken past 500 links in that field;
@@ -870,6 +1140,14 @@ async def cancel_order(order_id: int, actor=None) -> None:
 - Inside the block, `await act.record_update(obj, before=snapshot)` records an update; take the
   snapshot with `history.snapshot(obj)` before changing the object. `await act.record_create(obj)`
   records a new row. An update that changed nothing records nothing.
+- `act.set_meta(name, value)` adds an entry to the action's `meta`, written with the action when the
+  block ends. Its entries win over the same names in `meta=`. A nested block's `meta=` is dropped
+  (the outer action's is kept), but its `set_meta` entries go to the outer action, a later one
+  replacing an earlier one of the same name. When the action records no change, nothing is written,
+  `meta` included. `set_meta` refuses the names the panel itself gives meaning to (`inline`,
+  `selected`, `links_unrecorded`, `revert`, `restore`) with a `ValueError`. `meta=` does not check
+  them, but the panel reads these names only from actions whose source is `panel`, so an action
+  recorded with `source="code"` (the default) never changes what a restore or a history page does.
 - The block writes its entry when it ends. It joins the transaction your code has open, so the data and
   the history commit or roll back together. With no transaction open, your writes and the history entry
   commit separately.
@@ -932,7 +1210,16 @@ object).
   Content-Security-Policy
   `default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`). WebSocket
   connections to the panel are refused.
+- The panel's pages load only its own static files (a stylesheet and scripts; no inline script or
+  style). Their addresses carry `?v=` with a fingerprint of their content, and each page names that
+  fingerprint in a `devadmin-assets` meta tag. When a link inside the panel loads a page whose
+  fingerprint differs from the one the tab started with, after an upgrade for example, the tab reloads
+  that page in full instead of mixing old scripts with new markup. Tabs opened on 0.2, which has no
+  fingerprint, must be reloaded by hand once.
 - Unknown query parameters, unknown sort columns and undeclared filters are answered with 400.
+- Text that cannot be encoded as UTF-8 (a lone surrogate, which host code can store in a JSON value on
+  SQLite) is shown with U+FFFD in its place, in forms and on every other page. Saving a form whose JSON
+  box still shows the replaced text writes nothing for that field.
 
 ### Sensitive fields and permissions
 
@@ -1006,10 +1293,63 @@ devadmin purge-history --older-than 365d --config myproject.admin_panel:config
 Errors are one line on stderr starting with `error: `, warnings start with `warning: `. Add
 `--traceback` to see the full traceback of an unexpected error.
 
+## Large tables
+
+The panel adds no index to your tables; give large tables the indexes its queries use. On PostgreSQL,
+Tortoise creates no index for a foreign key unless the field says `db_index=True`.
+
+- Inlines: index every inline's foreign key, ideally together with the inline's `ordering`, for
+  example `class Meta: indexes = (("order_id", "position"),)`. Without it, opening the parent's form
+  scans the child table. The panel logs one warning per inline at startup (logger `devadmin`) when the
+  model declares no index that starts with that column (`db_index=True`, `unique=True`, or a
+  `Meta.indexes` or `Meta.unique_together` entry); it reads the model, not the database, so an index
+  created only in a migration is not seen.
+- Filters: index every foreign key in `list_filter`. A many-to-many link table gets a unique index that
+  starts with the owner's column; add one on the other column (for example `tag_id`), which deletes,
+  restores and the links shown for the target side look rows up by.
+- Sorting: a list is ordered by the sorted column and then by the primary key; a column users sort a
+  large list by needs a btree index (on PostgreSQL, `(column, id)` serves both).
+- Search: every word becomes one condition per search field, joined by `OR`. PostgreSQL uses indexes
+  for such a condition only when every field of `search_fields` has one; a single field without an index
+  makes every search scan the table. The conditions the panel generates are:
+  - `=field` on the primary key or a number: `"id" = $1`, served by the primary key or a btree index;
+  - `=field` on text: `UPPER(CAST("code" AS VARCHAR)) = UPPER($1)`;
+  - `^field`: `UPPER(CAST("isbn" AS VARCHAR)) LIKE UPPER('978-0001%')`;
+  - plain `field`: `UPPER(CAST("title" AS VARCHAR)) LIKE UPPER('%word%')`.
+
+  Index the exact expression with a trigram index, for `^`, plain and text `=` fields alike:
+  `CREATE EXTENSION pg_trgm;` then
+  `CREATE INDEX ON book USING gin (UPPER(CAST(title AS VARCHAR)) gin_trgm_ops);` and the same for
+  `isbn`. A btree index with `text_pattern_ops` serves `^` only while PostgreSQL plans for the typed
+  word; the panel sends the word as a parameter, and after a few runs PostgreSQL may switch to a
+  generic plan that cannot use it, which turns the whole search back into a table scan. Measured on a
+  table of a million rows with `search_fields = ["=id", "^isbn", "title"]`: a search for a key went
+  from 527 ms to 5 ms, a word found nowhere from 595 ms to 3 ms, and an ISBN prefix from 483 ms to
+  70 ms. A path through a relation (`author__name`) needs the index on the related table.
+- Counts: an unfiltered list on PostgreSQL shows the planner's estimate above `exact_count_threshold`
+  rows. A list with a search or a filter counts at most `exact_count_threshold` + 1 matching rows and
+  above that shows "more than N rows" with previous/next links; the count stops early, but a search no
+  index serves still scans until it has found that many rows or reached the end.
+- Deep pages: OFFSET pagination reads every row before the page, so lists, Recent actions and history
+  pages open pages up to row 10 000 (page × rows per page) and answer 400 beyond that, asking to narrow
+  the search or the filters.
+- History: the history tables come with the indexes the pages use; Recent actions and the home page
+  read a bounded number of changes per action, and a restore writes its rows in batches. Purge old
+  history with `devadmin purge-history` to keep the tables small.
+
 ## Limitations
 
 - The interface is in English only.
-- Rows cannot be edited on the list page. There are no inlines.
+- Rows cannot be edited on the list page.
+- Inlines cannot be nested, an inline row cannot hold a many-to-many field or a field of a type the
+  form cannot edit, rows cannot be reordered, and an inline manages at most 500 rows (`max_num`). A
+  row that was deleted or moved after the page was loaded refuses the whole save, even when the user
+  did not touch it, because the page sends every row it showed.
+- A child model whose admin class overrides `save_model` or `delete_model` without
+  `transactional = True` cannot be an inline (unless the hook can never run there), and neither can a
+  parent with such a `save_model` have inlines.
+- `max_num` is checked against the rows the panel loaded for the POST, without a lock: two saves at
+  the same moment can together take an inline past `max_num`.
 - Revert and restore can only write what history stored: values of sensitive fields, the links of
   delete entries written before 0.3 and links beyond 500 per object and field do not come back, and a
   model whose class overrides `save_model` cannot be restored from the panel.
@@ -1027,8 +1367,12 @@ Errors are one line on stderr starting with `error: `, warnings start with `warn
   form parser's field limit), and there is no "select all rows across pages".
 - History shows the values of fields hidden from the form with `exclude` (see [History](#history)).
 - The history pages do not show the client address, and there is no page for a single action.
-- Recent actions loads every change of each action it lists, so an action with thousands of changes
-  (a large delete, for example) makes that page heavy.
+- Lists, Recent actions and history pages open no page that starts beyond row 10 000; narrow the
+  search or the filters to reach later rows. There is no keyset ("load more") pagination.
+- A list with a search or a filter shows an exact row count only up to `exact_count_threshold`.
+- A restore page refuses an action with more than `max_cascade_rows` + 1000 changes.
+- An object's history page finds the actions that touched the object through the change table and
+  orders them by action; on very long histories that lookup reads every change of the object.
 - On SQLite, Tortoise returns decimals without trailing zeros, so forms and history show `19.5` for a
   stored `19.50`, and history can show exponent form such as `1E+1` for `10.00`. On PostgreSQL,
   Tortoise passes the database's decimal through unchanged, with its stored scale.
@@ -1061,4 +1405,6 @@ temporary directory at every start and removes it on exit:
 ```
 
 Open `http://127.0.0.1:8000/dev-admin/` and log in as `root@b.uz` with password `pw`. `user@b.uz` with
-the same password has no access.
+the same password has no access. An author's page edits that author's books inline ("Prolific Author"
+has more than `max_num` of them), and a book's page lists its reviews read-only, since reviews are a
+read-only model there.

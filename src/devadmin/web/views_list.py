@@ -8,7 +8,7 @@ from starlette.responses import Response
 
 from devadmin.adapters.base import FieldInfo, FieldType
 from devadmin.core.binding import ActionSpec, BoundAdmin
-from devadmin.core.listing import BadRequest, ListParams, parse_list_params, run_list
+from devadmin.core.listing import BadRequest, ListParams, last_page, parse_list_params, run_list
 from devadmin.web.deps import ctx_of, get_admin, nav_groups, render, search_hint, url
 from devadmin.web.views_history import recent_entries
 
@@ -171,9 +171,11 @@ def _filters(admin: BoundAdmin, params: ListParams, links: ListLinks, request: R
     return views
 
 
-def page_numbers(current: int, pages: int | None) -> list[int | None]:
+def page_numbers(current: int, pages: int | None, last: int | None = None) -> list[int | None]:
     if pages is None:
         return []
+    if last is not None:
+        pages = min(pages, last)
     wanted = {1, pages, *range(current - PAGE_WINDOW, current + PAGE_WINDOW + 1)}
     numbers: list[int | None] = []
     for number in sorted(n for n in wanted if 1 <= n <= pages):
@@ -183,7 +185,9 @@ def page_numbers(current: int, pages: int | None) -> list[int | None]:
     return numbers
 
 
-def row_count(total: int | None, approximate: int | None) -> str:
+def row_count(total: int | None, approximate: int | None, at_least: int | None = None) -> str:
+    if at_least is not None:
+        return f"more than {at_least:,} rows".replace(",", " ")
     if total is None:
         return f"about {approximate or 0:,} rows".replace(",", " ")
     return "1 row" if total == 1 else f"{total} rows"
@@ -242,8 +246,8 @@ async def list_response(
         headers=_headers(admin, params, links),
         rows=rows,
         page=result.page,
-        page_numbers=page_numbers(result.page.page, result.page.pages),
-        row_count=row_count(result.page.total, result.page.approximate),
+        page_numbers=page_numbers(result.page.page, result.page.pages, last_page(result.page.per_page)),
+        row_count=row_count(result.page.total, result.page.approximate, result.page.at_least),
         can_add=admin.options.has_add_permission(request),
         actions=list(available_actions(request, admin).values()),
         list_query=urlencode(current),
