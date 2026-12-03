@@ -762,7 +762,7 @@ def _error_message(page) -> str:
     return unescape(re.search(r'<section class="card error-page">.*?<p>(.*?)</p>', page.text, re.DOTALL)[1])
 
 
-@pytest.mark.parametrize("query", ["p=0", "p=000", "p=abc", "p=202", "p=0202", "p=1&p=2", "x=1", "p=1&x=1&x=2"])
+@pytest.mark.parametrize("query", ["p=0", "p=000", "p=abc", "p=1&p=2", "x=1", "p=1&x=1&x=2"])
 async def test_page_errors_read_exactly_like_the_list_page(logged_in, book, query):
     listing = await logged_in.get(f"{BOOK}/?{query}")
     history = await logged_in.get(f"{BOOK}/{book.id}/history?{query}")
@@ -772,8 +772,28 @@ async def test_page_errors_read_exactly_like_the_list_page(logged_in, book, quer
 
 
 async def test_the_last_allowed_page_is_accepted(logged_in, book):
-    assert (await logged_in.get(f"{BOOK}/{book.id}/history?p=201")).status_code == 200
-    assert (await logged_in.get(f"{RECENT}?p=201")).status_code == 200
+    assert (await logged_in.get(f"{BOOK}/{book.id}/history?p=20001")).status_code == 200
+    assert (await logged_in.get(f"{RECENT}?p=20001")).status_code == 200
+
+
+async def test_history_pages_reach_further_than_list_pages(logged_in, book):
+    assert (await logged_in.get(f"{BOOK}/?p=202")).status_code == 400
+    assert (await logged_in.get(f"{BOOK}/{book.id}/history?p=202")).status_code == 200
+    assert (await logged_in.get(f"{RECENT}?p=202")).status_code == 200
+    beyond = await logged_in.get(f"{RECENT}?p=20002")
+    assert beyond.status_code == 400
+    assert _error_message(beyond) == "parameter 'p': '20002' starts beyond row 1000000"
+
+
+async def test_the_last_history_page_that_can_be_opened_has_no_older_link(logged_in, book, adapter, monkeypatch):
+    monkeypatch.setattr("devadmin.web.views_history.MAX_OFFSET", 0)
+    for number in range(51):
+        await _insert(adapter, [_stored("models.Book", book.id)], summary=f"edit {number}")
+    for path in (f"{BOOK}/{book.id}/history", RECENT):
+        page = await logged_in.get(path)
+        assert page.status_code == 200 and len(entries_of(page)) == 50
+        assert 'rel="next"' not in page.text
+        assert (await logged_in.get(f"{path}?p=2")).status_code == 400
 
 
 async def test_unknown_query_parameters_are_400(logged_in, book):

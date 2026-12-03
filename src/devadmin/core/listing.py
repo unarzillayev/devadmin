@@ -125,29 +125,31 @@ def _check_search(admin: BoundAdmin, text: str) -> str:
     return text
 
 
-def parse_page(raw: str, per_page: int) -> int:
+def parse_page(raw: str, per_page: int, max_offset: int | None = None) -> int:
     if raw == "":
         return 1
     if _PAGE.fullmatch(raw) is None:
         raise _invalid("p", raw, "is not a page number")
-    return _checked_page(int(raw), per_page)
+    return _checked_page(int(raw), per_page, max_offset)
 
 
 def _page(admin: BoundAdmin, raw: str) -> int:
     return parse_page(raw, admin.list_per_page)
 
 
-def _checked_page(page: int, per_page: int) -> int:
+def _checked_page(page: int, per_page: int, max_offset: int | None = None) -> int:
     if page < 1:
         raise _invalid("p", str(page), "is not a page number")
-    if page > last_page(per_page):
+    if page > last_page(per_page, max_offset):
+        if max_offset is not None:
+            raise _invalid("p", str(page), f"starts beyond row {max_offset}")
         reason = f"starts beyond row {_MAX_OFFSET}; narrow the search or the filters to reach later rows"
         raise _invalid("p", str(page), reason)
     return page
 
 
-def last_page(per_page: int) -> int:
-    return _MAX_OFFSET // per_page + 1
+def last_page(per_page: int, max_offset: int | None = None) -> int:
+    return (_MAX_OFFSET if max_offset is None else max_offset) // per_page + 1
 
 
 def _check_page(admin: BoundAdmin, page: int) -> int:

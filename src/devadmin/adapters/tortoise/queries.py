@@ -143,6 +143,7 @@ async def count_up_to(model: type[Model], query: Query, limit: int) -> int:
         queryset = _filtered(model, query).limit(limit).values(model._meta.pk_attr)
         queryset._choose_db_if_not_chosen()
         queryset._make_query()
+        queryset.query._orderbys = []
         sql, params = queryset.query.get_parameterized_sql()
         rows = await queryset._db.execute_query_dict(f'SELECT COUNT(*) AS "count" FROM ({sql}) AS "counted"', params)
     except ValidationError:

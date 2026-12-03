@@ -1177,3 +1177,20 @@ async def test_add_links_many_skips_existing_links(db, adapter, author, count_qu
         [(books[0].id, tags[0].id), (books[0].id, tags[1].id), (books[1].id, tags[2].id)]
     )
     assert await adapter.add_links_many(Book, "tags", []) == 0
+
+
+async def test_count_up_to_does_not_sort_by_the_model_default_ordering(db, adapter, books, monkeypatch):
+    from pypika_tortoise import Order as TortoiseOrder
+    monkeypatch.setattr(Book._meta, "_default_ordering", (("title", TortoiseOrder.desc),))
+    seen = []
+    client = type(connections.get("default"))
+    original = client.execute_query_dict
+
+    async def spy(self, query, values=None):
+        seen.append(query)
+        return await original(self, query, values)
+
+    monkeypatch.setattr(client, "execute_query_dict", spy)
+    count = await adapter.count_up_to(Book, _query(filters=[Filter("status", "eq", "published")]), 1000)
+    assert count == await Book.filter(status="published").count()
+    assert seen and all("ORDER BY" not in query.upper() for query in seen)

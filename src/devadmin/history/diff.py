@@ -1,6 +1,7 @@
+import json
 from typing import Any
 
-from devadmin.adapters.base import FieldInfo, ModelInfo
+from devadmin.adapters.base import FieldInfo, FieldType, ModelInfo
 from devadmin.history.encoding import (
     SENSITIVE,
     NonFinite,
@@ -169,6 +170,8 @@ def _updated(
 
 
 def _same(old: Any, new: Any, field: FieldInfo) -> bool:
+    if field.type is FieldType.JSON:
+        return _json_text(old, field) == _json_text(new, field)
     if is_nan(old) or is_nan(new):
         return is_nan(old) and is_nan(new)
     try:
@@ -179,3 +182,7 @@ def _same(old: Any, new: Any, field: FieldInfo) -> bool:
     if isinstance(old, (dict, list)) and isinstance(new, (dict, list)):
         return encode_value(old, field) == encode_value(new, field)
     return False
+
+
+def _json_text(value: Any, field: FieldInfo) -> str:
+    return json.dumps(encode_value(value, field), sort_keys=True, default=repr)

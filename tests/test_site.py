@@ -1357,3 +1357,32 @@ def test_an_adapter_without_the_link_methods_stops_startup():
         "AdminConfig.adapter: must provide read_links(model, field, keys, side, limit)",
         "AdminConfig.adapter: must provide add_links(model, field, pk, targets)",
     ]
+
+
+def test_a_history_store_without_the_0_3_methods_stops_startup():
+    class OldStore:
+        async def recent(self, offset, limit):
+            return []
+
+        async def action(self, action_id):
+            return None
+
+    class AdapterWithOldStore(FakeAdapter):
+        history = OldStore()
+
+    config = AdminConfig(
+        adapter=AdapterWithOldStore(),
+        user_model="fake.Account",
+        login_field="email",
+        password_field="password_hash",
+        verify_password=lambda plain, hashed: False,
+        secret_key="fake-secret-key-0123456789",
+    )
+    with pytest.raises(ConfigError) as caught:
+        Site(config).build()
+    assert str(caught.value).splitlines() == [
+        "AdminConfig.adapter.history: must provide recent(offset, limit, per_action)",
+        "AdminConfig.adapter.history: must provide actions(action_ids, per_action, skip)",
+        "AdminConfig.adapter.history: must provide action(action_id, only)",
+        "AdminConfig.adapter.history: must provide change_count(action_id)",
+    ]

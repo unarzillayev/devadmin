@@ -169,9 +169,9 @@ Read this before you run 0.3 against the database of a 0.2 panel.
 - Do not serve a database that 0.3 has written with 0.2 again. Nothing crashes, but 0.2 shows changes of
   links as raw JSON, shows the change without fields that an inline save records for its object as an
   empty change, and cannot restore some deletes that 0.3 recorded.
-- Pages that start beyond row 10 000 (page × rows per page) of a list, Recent actions or an object's
-  history answer 400 with a message to narrow the search or the filters. 0.2 allowed up to row 1 000 000,
-  so a bookmarked deep page URL now fails.
+- List pages that start beyond row 10 000 (page × rows per page) answer 400 with a message to narrow
+  the search or the filters. 0.2 allowed up to row 1 000 000, so a bookmarked deep list page URL now
+  fails. Recent actions and history pages still open pages up to row 1 000 000.
 - A list with a search or a filter (including `get_queryset_filters`) counts at most
   `exact_count_threshold` rows; beyond that it shows "more than N rows" with previous/next links instead
   of page numbers and an exact total.
@@ -914,7 +914,7 @@ removes from the form still appear in history. Use `sensitive_patterns` to hide 
   than they show (plus the change without fields of an inline save), and count the rest without
   reading it, so an action with thousands of changes costs as little as a small one. An object's
   history page reads the inline saves it lists the same way, in one query for the page. Pages that
-  start beyond row 10 000 answer 400; see [Large tables](#large-tables).
+  start beyond row 1 000 000 answer 400, and the last page that can be opened has no "Older" link.
 
 ### Reverting a change
 
@@ -1330,9 +1330,9 @@ Tortoise creates no index for a foreign key unless the field says `db_index=True
   rows. A list with a search or a filter counts at most `exact_count_threshold` + 1 matching rows and
   above that shows "more than N rows" with previous/next links; the count stops early, but a search no
   index serves still scans until it has found that many rows or reached the end.
-- Deep pages: OFFSET pagination reads every row before the page, so lists, Recent actions and history
-  pages open pages up to row 10 000 (page × rows per page) and answer 400 beyond that, asking to narrow
-  the search or the filters.
+- Deep pages: OFFSET pagination reads every row before the page, so lists open pages up to row 10 000
+  (page × rows per page) and answer 400 beyond that, asking to narrow the search or the filters. Recent
+  actions and history pages, which have no search, open pages up to row 1 000 000 over their indexes.
 - History: the history tables come with the indexes the pages use; Recent actions and the home page
   read a bounded number of changes per action, and a restore writes its rows in batches. Purge old
   history with `devadmin purge-history` to keep the tables small.
@@ -1367,8 +1367,9 @@ Tortoise creates no index for a foreign key unless the field says `db_index=True
   form parser's field limit), and there is no "select all rows across pages".
 - History shows the values of fields hidden from the form with `exclude` (see [History](#history)).
 - The history pages do not show the client address, and there is no page for a single action.
-- Lists, Recent actions and history pages open no page that starts beyond row 10 000; narrow the
-  search or the filters to reach later rows. There is no keyset ("load more") pagination.
+- Lists open no page that starts beyond row 10 000, Recent actions and history pages none beyond row
+  1 000 000; narrow a list's search or filters to reach later rows. There is no keyset ("load more")
+  pagination.
 - A list with a search or a filter shows an exact row count only up to `exact_count_threshold`.
 - A restore page refuses an action with more than `max_cascade_rows` + 1000 changes.
 - An object's history page finds the actions that touched the object through the change table and

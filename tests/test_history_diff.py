@@ -633,3 +633,19 @@ def test_shared_sub_objects_are_neither_shallow_nor_cycles():
     looped: list = []
     looped.append(looped)
     assert not depth_exceeds(looped) and digest(looped) != digest([[]])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [({"a": 1}, {"a": True}), (0, False), ([1.0], [1]), ({"a": None}, {}), ("1", 1)],
+)
+def test_json_values_that_differ_only_in_type_are_a_change(book_info, book_fields, old, new):
+    before = {"id": 1, "meta": old}
+    change = build_change("update", book_info, 1, "T", before, {"id": 1, "meta": new}, book_fields, set(), {}, {})
+    assert change is not None and set(change.changes) == {"meta"}
+
+
+def test_json_objects_with_the_same_keys_in_another_order_are_unchanged(book_info, book_fields):
+    before = {"id": 1, "meta": {"a": 1, "b": [1, 2]}}
+    after = {"id": 1, "meta": {"b": [1, 2], "a": 1}}
+    assert build_change("update", book_info, 1, "T", before, after, book_fields, set(), {}, {}) is None

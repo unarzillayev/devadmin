@@ -10,7 +10,7 @@ from starlette.responses import Response
 
 from devadmin.adapters.base import Filter, Query, RejectedValue
 from devadmin.core.binding import BoundAdmin
-from devadmin.core.listing import BadRequest, minute_text, parse_page, scoped_query
+from devadmin.core.listing import BadRequest, last_page, minute_text, parse_page, scoped_query
 from devadmin.core.options import ModelAdmin
 from devadmin.history.records import ChangeRecord, HistoryEntry, related_only
 from devadmin.history.render import DiffRow, linked_from_rows, printable_line, render_change
@@ -22,6 +22,7 @@ logger = logging.getLogger("devadmin")
 router = APIRouter()
 
 PER_PAGE = 50
+MAX_OFFSET = 1_000_000
 SHOWN_LIMIT = 200
 CHANGE_LINES = 20
 HOME_CHANGE_LINES = 3
@@ -93,7 +94,7 @@ def page_number(request: Request) -> int:
     for name, value in params.items():
         if name != "p":
             raise BadRequest(f"unknown parameter {_quote(name)}")
-        page = parse_page(value, PER_PAGE)
+        page = parse_page(value, PER_PAGE, MAX_OFFSET)
     return page
 
 
@@ -263,7 +264,7 @@ def _live_text(request: Request, admin: BoundAdmin, obj: Any) -> str | None:
 def _pages(request: Request, page: int, has_next: bool, *parts: Any) -> dict[str, str | None]:
     return {
         "prev_link": url(request, *parts, p=page - 1 if page > 2 else None) if page > 1 else None,
-        "next_link": url(request, *parts, p=page + 1) if has_next else None,
+        "next_link": url(request, *parts, p=page + 1) if has_next and page < last_page(PER_PAGE, MAX_OFFSET) else None,
     }
 
 

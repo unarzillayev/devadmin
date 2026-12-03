@@ -42,6 +42,13 @@ _ADAPTER_METHODS = {
     "fk_reprs_many": "objs",
 }
 
+_STORE_METHODS = {
+    "recent": ("offset", "limit", "per_action"),
+    "actions": ("action_ids", "per_action", "skip"),
+    "action": ("action_id", "only"),
+    "change_count": ("action_id",),
+}
+
 
 def _unindexed_inlines(admins: Mapping[str, BoundAdmin], indexed: Callable[[Any, str], bool]) -> list[str]:
     found = []
@@ -329,6 +336,11 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
     for method, signature in _ADAPTER_METHODS.items():
         if not callable(getattr(config.adapter, method, None)):
             errors.append(f"AdminConfig.adapter: must provide {method}({signature})")
+    store = getattr(config.adapter, "history", None)
+    if store is not None:
+        for method, names in _STORE_METHODS.items():
+            if not _takes(getattr(store, method, None), names):
+                errors.append(f"AdminConfig.adapter.history: must provide {method}({', '.join(names)})")
     if not isinstance(config.secret_key, str) or len(config.secret_key) < 16:
         errors.append("AdminConfig.secret_key: must be a string of at least 16 characters")
     for option in ("session_seconds", "exact_count_threshold", "max_cascade_rows", "max_export_rows"):
@@ -341,3 +353,15 @@ def _config_errors(config: AdminConfig, schema: Mapping[str, Mapping[str, FieldI
         if hook is not None and not callable(hook):
             errors.append(f"AdminConfig.{option}: must be a callable or None")
     return errors
+
+
+def _takes(method: Any, names: tuple[str, ...]) -> bool:
+    if not callable(method):
+        return False
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return True
+    return all(name in parameters for name in names)

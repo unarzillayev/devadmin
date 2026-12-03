@@ -14,10 +14,10 @@ Upgrading from 0.2
 - Do not serve a database written by 0.3 with 0.2 again: nothing crashes, but 0.2 shows link changes as
   raw JSON, shows the change without fields that an inline save records for its object as an empty
   change, and cannot restore some 0.3 deletes.
-- Pages that start beyond row 10 000 (page × rows per page) of a list, Recent actions or an object's
-  history answer 400 asking to narrow the search or the filters; 0.2 allowed up to row 1 000 000, so
-  deep page URLs saved from 0.2 fail.
-- A list with a search or a filter shows "more than N rows" with previous/next links once more than
+- List pages that start beyond row 10 000 (page × rows per page) answer 400 asking to narrow the
+  search or the filters; 0.2 allowed up to row 1 000 000, so deep list page URLs saved from 0.2 fail.
+  Recent actions and history pages keep the 0.2 limit.
+- A list with a search, a filter or a row scope from `get_queryset_filters` shows "more than N rows" with previous/next links once more than
   `exact_count_threshold` rows match, instead of an exact count and page numbers.
 - A restore page refuses an action with more than `max_cascade_rows` + 1000 changes.
 - An inline whose child foreign key has no declared index logs a warning at startup.
@@ -70,10 +70,12 @@ Changed
   batches, moves a key sequence once per model, writes links, puts back cleared references and reads
   rows, links and names for its history in batches: its queries grow with the models and fields
   involved, not with the rows. What it records is unchanged.
-- A list with a search or a filter counts at most `exact_count_threshold` + 1 rows and above that shows
-  "more than N rows" with previous/next links, like the estimate of an unfiltered list.
-- Lists, Recent actions and history pages open pages up to row 10 000 and answer 400 beyond, asking to
-  narrow the search or the filters; page links stop at the last page that can be opened.
+- A list with a search, a filter or a row scope counts at most `exact_count_threshold` + 1 rows and
+  above that shows "more than N rows" with previous/next links, like the estimate of an unfiltered
+  list. The count ignores the model's default ordering.
+- Lists open pages up to row 10 000 and answer 400 beyond, asking to narrow the search or the filters;
+  page links stop at the last page that can be opened. Recent actions and history pages open pages up
+  to row 1 000 000, as in 0.2, and their "Older" link stops at the last one.
 - An inline whose child foreign key has no declared index (`db_index`, `unique`, `Meta.indexes`,
   `Meta.unique_together`) logs a warning at startup (logger `devadmin`). The README has a new section,
   "Large tables", on the indexes large tables need, including for search fields.
@@ -86,6 +88,11 @@ Changed
   `devadmin`), unless the field can be filled elsewhere.
 - A JSON value holding NaN or Infinity is recorded in history as a marker with a digest, never written
   back as text by a revert or restore.
+- A JSON value that changes only in type (`1` to `true`, `0` to `false`, `1.0` to `1`) is recorded in
+  history as a change; 0.2 saved it without a history entry. The same keys in another order are not a
+  change.
+- Startup refuses a history store without `actions`, `change_count`, `recent(..., per_action)` and
+  `action(..., only)`, naming each missing method.
 - A history row whose JSON cannot be read is listed as "This entry could not be read." instead of
   breaking Recent actions, the home page and history pages (this also affected 0.2).
 - Text with lone surrogates (stored by host code in JSON on SQLite) no longer breaks the pages that
